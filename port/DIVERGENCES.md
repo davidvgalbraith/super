@@ -6915,3 +6915,13 @@ merging duplicate members.
   `compiler/semantic/checker.go`.  Checked by
   `ztests/compiler/ztests/sql/json-empty-container.yaml`.  Not yet fixed in
   Go.
+
+## upcast: a value whose type names any (Go bug, fixed in Rust)
+
+- What: with `type foo=any`, upcasting a `foo` to a type with `foo` in a
+  union made it a `super(all)` rather than leaving it a `foo`, so `fuse` and
+  `superfuse` of it and an `int64` panicked.
+- Where: `crates/superdb-runtime/src/expr/function/fuse.rs`
+  (`upcast_here`); Go's `runtime/expr/function/upcast.go`, from reading it.
+  Checked by `ztests/runtime/ztests/expr/upcast-named-any.yaml`.  Not yet
+  fixed in Go.

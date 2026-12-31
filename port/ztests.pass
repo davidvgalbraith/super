@@ -1442,6 +1442,7 @@ runtime/ztests/expr/unnest-expr-nested.yaml  6200c43f
 runtime/ztests/expr/unnest-expr-null.yaml  394d3e21
 runtime/ztests/expr/unnest-expr-outer-vars.yaml  571c3ea3
 runtime/ztests/expr/unnest-expr.yaml  f44a01f3
+runtime/ztests/expr/upcast-named-any.yaml  3dcddd50
 runtime/ztests/op/aggregate/agg-exprs.yaml/1  614bfe97
 runtime/ztests/op/aggregate/agg-exprs.yaml/2  0b7c7874
 runtime/ztests/op/aggregate/agg-exprs.yaml/3  d745d7e4
