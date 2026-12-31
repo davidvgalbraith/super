@@ -1085,9 +1085,7 @@ mod tests {
         assert_eq!(fused(&[Type::INT64]), "int64");
     }
 
-    /// [`rank`] as Go does it, with the margins of every pair of fields.  It repeatedly takes the best
-    /// remaining field (by Copeland score, then net margin, then name) that no
-    /// remaining field beats.
+    /// The old [`rank`], which scores every pair of fields.
     fn go_rank(margins: &[Vec<i32>], fields: Vec<Field>) -> Vec<Field> {
         let n = fields.len();
         let mut copeland = vec![0i64; n];
