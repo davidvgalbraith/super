@@ -399,7 +399,8 @@ statements.
 
 The `-objectcap` option sets the target number of values in each of the
 table's data objects, which [manage](#super-db-manage) uses when compacting
-the table.
+the table.  A load ends an object of large values before that, when its values
+take about 4 GiB of memory.
 
 A newly created table is initialized with a branch called `main`.
 
@@ -703,6 +704,9 @@ For a table without a sort key, key ranges have no meaning, so compaction
 instead packs objects holding fewer than half the target number of values
 into larger objects that fit within the target.  Larger objects are left
 as is.
+
+Objects are also not merged when their combined size in storage is over 4 GiB,
+unless their key ranges overlap.
 
 Each pass leaves objects that a following pass won't compact again, so
 repeated passes over an unchanged table do no work.

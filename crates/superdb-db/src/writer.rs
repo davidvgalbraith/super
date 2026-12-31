@@ -79,6 +79,8 @@ pub struct Writer {
     input_sorted: bool,
     /// The values pushed since the last object was written.
     builder: LargeBuilder,
+    /// The size of buffered values at which an object is written.
+    pub(crate) max_bytes: usize,
     stats: ImportStats,
 }
 
@@ -92,6 +94,7 @@ impl Writer {
             objects: Vec::new(),
             input_sorted: false,
             builder: LargeBuilder::default(),
+            max_bytes: data::MAX_OBJECT_BYTES as usize,
             stats: ImportStats::default(),
         }
     }
@@ -105,6 +108,10 @@ impl Writer {
     pub fn new_sorted(rctx: &Arc<Context>, table: &Table) -> Writer {
         Writer {
             input_sorted: true,
+            // Compaction plans by the count and stored size of objects, so
+            // if this cut them by their size in memory, each pass could
+            // compact the same objects again.
+            max_bytes: usize::MAX,
             ..Writer::new(rctx, table)
         }
     }
@@ -125,7 +132,8 @@ impl Writer {
     }
 
     /// Go's `Push`: buffers the values of `vec`, writing an object when
-    /// the buffer reaches the table's object cap.
+    /// the buffer reaches the table's object cap or, in a load, when its
+    /// values are large (see [`data::MAX_OBJECT_BYTES`]).
     pub fn push_vec(&mut self, vec: &Any) -> Result<()> {
         self.rctx.err()?;
         let Some(vec) = unlabel(vec).0 else {
@@ -135,7 +143,9 @@ impl Writer {
             return Ok(());
         }
         self.builder.write(vec);
-        if u64::from(self.builder.len()) >= self.table.config.object_cap {
+        if u64::from(self.builder.len()) >= self.table.config.object_cap
+            || self.builder.size() >= self.max_bytes
+        {
             return self.flush(false);
         }
         Ok(())

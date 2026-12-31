@@ -1326,6 +1326,7 @@ pub struct LargeBuilder {
     nbytes: usize,
     max_bytes: usize,
     len: u32,
+    size: usize,
 }
 
 impl Default for LargeBuilder {
@@ -1336,6 +1337,7 @@ impl Default for LargeBuilder {
             nbytes: 0,
             max_bytes: LARGE_BYTES,
             len: 0,
+            size: 0,
         }
     }
 }
@@ -1351,7 +1353,13 @@ impl LargeBuilder {
             self.last.write(&vec);
             self.nbytes += size;
             self.len += vec.len();
+            self.size += size;
         }
+    }
+
+    /// The size of the values written, by [`Any::value_size`].
+    pub fn size(&self) -> usize {
+        self.size
     }
 
     /// The number of values written.

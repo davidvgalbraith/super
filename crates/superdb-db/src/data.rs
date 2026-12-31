@@ -23,6 +23,12 @@ use crate::storage::Uri;
 /// Go's `data.DefaultObjectCap`: the default size of a data object.
 pub const DEFAULT_OBJECT_CAP: u64 = 1024 * 1024;
 
+/// The bytes of values at which a load ends a data object that has fewer than
+/// the object cap, as it holds them in memory until it writes the object, and
+/// the most bytes of stored objects that `super db manage` merges unless
+/// their keys overlap.
+pub const MAX_OBJECT_BYTES: u64 = 4 << 30;
+
 /// The scope of the types of data objects.
 pub(crate) const PKG: &str = "superdb.ai/db/data";
 

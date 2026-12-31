@@ -199,6 +199,23 @@ fn writer_cuts_at_object_cap_and_orders_desc() {
 }
 
 #[test]
+fn load_cuts_objects_of_large_values() {
+    let (_, root) = lake();
+    let table = create(&root, key(Which::Asc, &["x"]), 1000);
+    let rctx = Context::new(Sctx::new());
+    let counts = |mut w: Writer| {
+        w.max_bytes = w.max_bytes.min(100);
+        for x in 0..6 {
+            let v = format!("{{x:{x},s:\"{x:060}\"}}");
+            superdb_runtime::vio::copy(&mut w, &mut puller(&rctx, &[&v])).unwrap();
+        }
+        w.close().unwrap();
+        w.objects().iter().map(|o| o.count).collect::<Vec<_>>()
+    };
+    assert_eq!(counts(Writer::new(&rctx, &table)), [2, 2, 2]);
+}
+
+#[test]
 fn canceled_load_leaves_nothing() {
     let (mock, root) = lake();
     let table = create(&root, key(Which::Asc, &["x"]), 2);

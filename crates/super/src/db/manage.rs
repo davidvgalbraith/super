@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use superdb_compiler::srcfiles::plain;
 use superdb_dag::{Nulls, Uuid, Which};
-use superdb_db::data::Object;
+use superdb_db::data::{MAX_OBJECT_BYTES, Object};
 use superdb_db::database::{CommitMessage, Database};
 use superdb_db::extent::{Span, ValueCompare};
 use superdb_db::tables;
@@ -615,26 +615,35 @@ fn scan(objects: &[Object], config: &tables::Config) -> Vec<Vec<Uuid>> {
         }
     };
     if config.sort_keys.is_empty() {
-        scan_unsorted(objects, config.object_cap, &mut send);
+        scan_unsorted(objects, config.object_cap, MAX_OBJECT_BYTES, &mut send);
     } else {
-        scan_sorted(objects, config.object_cap, &mut send);
+        scan_sorted(objects, config.object_cap, MAX_OBJECT_BYTES, &mut send);
     }
     runs
 }
 
 /// Go's `scanSorted`: objects whose key ranges overlap are always
 /// compacted together, and consecutive objects that don't are compacted
-/// when their combined count fits in `object_cap`.
-fn scan_sorted(objects: &[Object], object_cap: u64, send: &mut dyn FnMut(&[&Object])) {
+/// when their combined count fits in `object_cap` and their combined size in
+/// `max_bytes`.
+fn scan_sorted(
+    objects: &[Object],
+    object_cap: u64,
+    max_bytes: u64,
+    send: &mut dyn FnMut(&[&Object]),
+) {
     let mut run: Vec<&Object> = Vec::new();
     let mut span: Option<Span> = None;
     let mut len = 0u64;
+    let mut bytes = 0u64;
     for o in objects {
         let overlaps = span
             .as_ref()
             .is_some_and(|s| s.overlaps_range(&o.min, &o.max));
-        if overlaps || len + o.count <= object_cap {
+        let fits = len + o.count <= object_cap && bytes + stored(o) <= max_bytes;
+        if overlaps || run.is_empty() || fits {
             add(&mut run, &mut span, &mut len, o);
+            bytes += stored(o);
             continue;
         }
         send(&run);
@@ -642,6 +651,7 @@ fn scan_sorted(objects: &[Object], object_cap: u64, send: &mut dyn FnMut(&[&Obje
         span = None;
         len = 0;
         add(&mut run, &mut span, &mut len, o);
+        bytes = stored(o);
     }
     send(&run);
 }
@@ -665,26 +675,107 @@ fn add<'a>(run: &mut Vec<&'a Object>, span: &mut Option<Span>, len: &mut u64, o:
     }
 }
 
+/// The size of `o`'s frames in storage.
+fn stored(o: &Object) -> u64 {
+    o.size.max(0) as u64
+}
+
 /// Go's `smallObjectFraction`.
 const SMALL_OBJECT_FRACTION: u64 = 2;
 
 /// Go's `scanUnsorted`: objects smaller than `object_cap /
-/// SMALL_OBJECT_FRACTION` packed, smallest first, into runs whose
-/// combined count fits in `object_cap`.
-fn scan_unsorted(objects: &[Object], object_cap: u64, send: &mut dyn FnMut(&[&Object])) {
-    let threshold = object_cap / SMALL_OBJECT_FRACTION;
-    let mut small: Vec<&Object> = objects.iter().filter(|o| o.count < threshold).collect();
+/// SMALL_OBJECT_FRACTION` (and, by size, than that fraction of `max_bytes`)
+/// packed, smallest first, into runs whose combined count fits in
+/// `object_cap` and whose combined size fits in `max_bytes`.
+fn scan_unsorted(
+    objects: &[Object],
+    object_cap: u64,
+    max_bytes: u64,
+    send: &mut dyn FnMut(&[&Object]),
+) {
+    let small = |o: &&Object| {
+        o.count < object_cap / SMALL_OBJECT_FRACTION
+            && stored(o) < max_bytes / SMALL_OBJECT_FRACTION
+    };
+    let mut small: Vec<&Object> = objects.iter().filter(small).collect();
     small.sort_by_key(|o| o.count);
     let mut run: Vec<&Object> = Vec::new();
-    let mut n = 0u64;
+    let (mut n, mut bytes) = (0u64, 0u64);
     for o in small {
-        if !run.is_empty() && n + o.count > object_cap {
+        if !run.is_empty() && (n + o.count > object_cap || bytes + stored(o) > max_bytes) {
             send(&run);
             run.clear();
-            n = 0;
+            (n, bytes) = (0, 0);
         }
         run.push(o);
         n += o.count;
+        bytes += stored(o);
     }
     send(&run);
+}
+
+#[cfg(test)]
+mod tests {
+    use superdb::Value;
+
+    use super::*;
+
+    /// An object of `count` values of `size` bytes with keys `min` to `max`.
+    fn object(count: u64, size: i64, min: i64, max: i64) -> Object {
+        Object {
+            min: Value::Int64(min),
+            max: Value::Int64(max),
+            count,
+            size,
+            ..Object::new()
+        }
+    }
+
+    type Scan = fn(&[Object], u64, u64, &mut dyn FnMut(&[&Object]));
+
+    /// The sizes of the objects in each run that `scan` finds.
+    fn runs(scan: Scan, objects: &[Object]) -> Vec<Vec<i64>> {
+        let mut runs = Vec::new();
+        scan(objects, 100, 1000, &mut |run| {
+            if run.len() >= 2 {
+                runs.push(run.iter().map(|o| o.size).collect());
+            }
+        });
+        runs
+    }
+
+    #[test]
+    fn runs_are_limited_by_size() {
+        let sorted = [
+            object(1, 400, 0, 1),
+            object(1, 500, 2, 3),
+            object(1, 600, 4, 5),
+            object(1, 700, 6, 7),
+        ];
+        assert_eq!(runs(scan_sorted, &sorted), [[400, 500]]);
+        // What that leaves isn't compacted again.
+        let after = [
+            object(2, 900, 0, 3),
+            object(1, 600, 4, 5),
+            object(1, 700, 6, 7),
+        ];
+        assert!(runs(scan_sorted, &after).is_empty());
+        // Objects that overlap are compacted however large they are.
+        let overlap = [object(1, 900, 0, 5), object(1, 900, 3, 7)];
+        assert_eq!(runs(scan_sorted, &overlap), [[900, 900]]);
+
+        let unsorted = [
+            object(1, 400, 0, 0),
+            object(2, 450, 0, 0),
+            object(3, 300, 0, 0),
+            object(4, 600, 0, 0),
+        ];
+        assert_eq!(runs(scan_unsorted, &unsorted), [[400, 450]]);
+        let after = [
+            object(3, 850, 0, 0),
+            object(3, 300, 0, 0),
+            object(4, 600, 0, 0),
+        ];
+        assert!(runs(scan_unsorted, &after).is_empty());
+    }
 }

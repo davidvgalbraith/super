@@ -3841,7 +3841,9 @@ lists them as expected differences.
   And Go builds each frame, and each data object of a load, as one vector,
   whose `uint32` offsets overflow at 4 GiB of strings.  Rust sizes the
   values before it builds a frame, and buffers an object as vectors of no
-  more than 1 GiB.
+  more than 1 GiB.  A load also ends an object at 4 GiB of values, as it's
+  held in memory, and `super db manage` doesn't merge objects of more than
+  4 GiB in storage unless their keys overlap.
 - Why: `super -o` and `super db load` wrote data that couldn't be read
   back, or panicked.
 - Where: `FRAME_BYTES` in `crates/superdb-vector/src/bsup/writer.rs`,
