@@ -310,7 +310,7 @@ fn write_frames(rctx: &Context, file: &File, vec: &Any, chunk: usize, rows: bool
 
 /// The number of columns, counting the leaves of the types of the values
 /// of `vec` (each type once), or about it, up to more than `limit`.
-fn leaf_columns(vec: &Any, limit: usize) -> usize {
+pub(crate) fn leaf_columns(vec: &Any, limit: usize) -> usize {
     // A type's hash and equality don't change (its interior mutability is
     // a cache).
     #[allow(clippy::mutable_key_type)]

@@ -46,6 +46,7 @@ bsup/ztests/no-dict.yaml  090a7f52
 bsup/ztests/presence.yaml  a8ef09f3
 bsup/ztests/pushdown.yaml  a3cd0dd5
 bsup/ztests/ref.yaml  0fcb0669
+bsup/ztests/refuse-sorted.yaml  7867a5a6
 bsup/ztests/search-pushdown.yaml  dd1d04f2
 bsup/ztests/super-recursive-named.yaml  72585e06
 bsup/ztests/type-change.yaml  06df22e0

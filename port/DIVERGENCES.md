@@ -6925,3 +6925,15 @@ merging duplicate members.
   (`upcast_here`); Go's `runtime/expr/function/upcast.go`, from reading it.
   Checked by `ztests/runtime/ztests/expr/upcast-named-any.yaml`.  Not yet
   fixed in Go.
+
+## bsup: sorted records are fused again
+
+- What: each batch of JSON has a fused type of its own, so a vector of sorted
+  JSON has records of about as many types as the input has batches.  Go's BSUP
+  writer gives a frame a full set of columns for each, so the file is bigger
+  and slower to read than the sort's input.  Rust's `super` fuses the records
+  of such a vector to one type before writing it.  The values, their types and
+  their order don't change, but `-superfused` shows the new type.
+- Where: `crates/superdb-runtime/src/op/refuse.rs`, called by
+  `crates/super/src/emitter.rs`.  Checked by
+  `ztests/bsup/ztests/refuse-sorted.yaml`.
