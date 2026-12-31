@@ -193,15 +193,16 @@ impl Fuser {
         match (a, b) {
             (Type::Record(af), Type::Record(bf)) => {
                 let mut fields = Vec::new();
+                let (a_index, b_index) = (FieldIndex::new(af), FieldIndex::new(bf));
                 for f in af.iter() {
-                    let t = match bf.iter().find(|g| g.name == f.name) {
-                        Some(g) => self.fuse2(&f.ty, &g.ty),
+                    let t = match b_index.get(&f.name) {
+                        Some(i) => self.fuse2(&f.ty, &bf[i].ty),
                         None => self.fuse2(&f.ty, &Type::MISSING),
                     };
                     fields.push(Field::new(f.name.clone(), t));
                 }
                 for g in bf.iter() {
-                    if af.iter().any(|f| f.name == g.name) {
+                    if a_index.get(&g.name).is_some() {
                         continue;
                     }
                     let t = self.fuse2(&g.ty, &Type::MISSING);
@@ -368,20 +369,21 @@ impl Fuser {
             match (sup, sub) {
                 (Type::Record(sf), Type::Record(bf)) => {
                     let mut fields: Vec<Field> = sf.to_vec();
+                    let (s_index, b_index) = (FieldIndex::new(sf), FieldIndex::new(bf));
                     for g in bf.iter() {
-                        if let Some(k) = sf.iter().position(|f| f.name == g.name) {
+                        if let Some(k) = s_index.get(&g.name) {
                             fields[k].ty = self.merge(&fields[k].ty, &g.ty);
                         }
                     }
                     // A field of sup that's not in sub is missing from sub's
                     // values.
                     for (k, f) in sf.iter().enumerate() {
-                        if !bf.iter().any(|g| g.name == f.name) {
+                        if b_index.get(&f.name).is_none() {
                             fields[k].ty = self.merge(&fields[k].ty, &Type::MISSING);
                         }
                     }
                     let t = self.sctx.must_lookup_type_record(fields);
-                    if !order_preserved(sf, bf) {
+                    if !order_preserved(&s_index, bf) {
                         return to_super(&self.sctx, t);
                     }
                     t
@@ -561,13 +563,8 @@ fn option(sctx: &Context, t: Type) -> Type {
     sctx.lookup_type_option(&t)
 }
 
-fn order_preserved(fused: &[Field], child: &[Field]) -> bool {
-    let index = |name: &str| {
-        fused
-            .iter()
-            .position(|g| g.name == name)
-            .map_or(-1, |i| i as i64)
-    };
+fn order_preserved(fused: &FieldIndex, child: &[Field]) -> bool {
+    let index = |name: &str| fused.get(name).map_or(-1, |i| i as i64);
     let mut off: i64 = -1;
     for f in child {
         if off < 0 {
@@ -583,11 +580,38 @@ fn order_preserved(fused: &[Field], child: &[Field]) -> bool {
     true
 }
 
+/// Finds the fields of a record type by name.
+struct FieldIndex<'a> {
+    fields: &'a [Field],
+    /// The index of each field, if there are enough that hashing is faster
+    /// than comparing names.
+    map: Option<HashMap<&'a str, usize>>,
+}
+
+impl<'a> FieldIndex<'a> {
+    fn new(fields: &'a [Field]) -> FieldIndex<'a> {
+        let entries = || fields.iter().enumerate().map(|(i, f)| (&*f.name, i));
+        FieldIndex {
+            fields,
+            map: (fields.len() > 32).then(|| entries().collect()),
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<usize> {
+        match &self.map {
+            Some(map) => map.get(name).copied(),
+            None => self.fields.iter().position(|f| &*f.name == name),
+        }
+    }
+}
+
 /// Orders the fields of the record types of a supertype by rank aggregation
 /// over the field orders of the fused types (see fieldorder.go in SuperDB).
 struct FieldOrderer {
     sctx: Context,
-    votes: HashMap<Type, Vec<Vec<i32>>>,
+    /// For each record type, the orders of its fields (by index) in the fused
+    /// types and the number of times each was voted for.
+    votes: HashMap<Type, HashMap<Vec<u32>, i64>>,
     memo: HashMap<Type, Type>,
 }
 
@@ -614,12 +638,16 @@ impl FieldOrderer {
             match sup {
                 Type::Record(sf) => {
                     let Type::Record(bf) = &sub else { return };
-                    self.vote_record(sup, sf, bf);
+                    let index = FieldIndex::new(sf);
+                    let mut order = Vec::with_capacity(bf.len());
                     for g in bf.iter() {
-                        if let Some(f) = sf.iter().find(|f| f.name == g.name) {
-                            self.vote(&f.ty, &g.ty);
+                        if let Some(i) = index.get(&g.name) {
+                            order.push(i as u32);
+                            self.vote(&sf[i].ty, &g.ty);
                         }
                     }
+                    let votes = self.votes.entry(sup.clone()).or_default();
+                    *votes.entry(order).or_default() += 1;
                 }
                 Type::Array(x) => {
                     if let Type::Array(y) = &sub {
@@ -671,24 +699,6 @@ impl FieldOrderer {
         })
     }
 
-    fn vote_record(&mut self, sup: &Type, sf: &[Field], bf: &[Field]) {
-        let n = sf.len();
-        let margins = self
-            .votes
-            .entry(sup.clone())
-            .or_insert_with(|| vec![vec![0; n]; n]);
-        let cols: Vec<usize> = bf
-            .iter()
-            .filter_map(|g| sf.iter().position(|f| f.name == g.name))
-            .collect();
-        for (i, &x) in cols.iter().enumerate() {
-            for &y in &cols[i + 1..] {
-                margins[x][y] += 1;
-                margins[y][x] -= 1;
-            }
-        }
-    }
-
     fn reorder(&mut self, t: &Type) -> Type {
         crate::stack::grow(|| {
             if let Some(out) = self.memo.get(t) {
@@ -700,8 +710,8 @@ impl FieldOrderer {
                         .iter()
                         .map(|f| Field::new(f.name.clone(), self.reorder(&f.ty)))
                         .collect();
-                    if let Some(margins) = self.votes.get(t) {
-                        fields = rank(margins, fields);
+                    if let Some(votes) = self.votes.get(t) {
+                        fields = rank(votes, fields);
                     }
                     self.sctx.must_lookup_type_record(fields)
                 }
@@ -738,71 +748,229 @@ impl FieldOrderer {
     }
 }
 
-/// Orders `fields` by the pairwise margins: it repeatedly takes the best
+/// Orders `fields` by the pairwise margins of `votes`, the orders of fields
+/// voted for and the number of votes for each: it repeatedly takes the best
 /// remaining field (by Copeland score, then net margin, then name) that no
 /// remaining field beats.
-fn rank(margins: &[Vec<i32>], fields: Vec<Field>) -> Vec<Field> {
+///
+/// A record may have many thousands of fields, as when its field names are
+/// data, so this avoids scoring every field against every other.  If two
+/// fields are in the same orders and one is first in all of them, it beats
+/// the other and does as well or better against any third, so it's taken
+/// first.  The fields are thus divided into chains of such fields, and only
+/// the first remaining field of each chain has a score.
+fn rank(votes: &HashMap<Vec<u32>, i64>, fields: Vec<Field>) -> Vec<Field> {
     let n = fields.len();
-    let mut copeland = vec![0i64; n];
-    let mut net = vec![0i64; n];
-    let mut beaten = vec![0i64; n];
-    for i in 0..n {
-        for (j, &m) in margins[i].iter().enumerate() {
-            if j == i {
-                continue;
-            }
-            if m > 0 {
-                copeland[i] += 1;
-            } else if m < 0 {
-                copeland[i] -= 1;
-                beaten[i] += 1;
-            }
-            net[i] += i64::from(m);
-        }
+    let mut names: Vec<usize> = (0..n).collect();
+    names.sort_by(|&a, &b| fields[a].name.cmp(&fields[b].name));
+    let mut name_rank = vec![0; n];
+    for (i, &x) in names.iter().enumerate() {
+        name_rank[x] = i;
     }
-    let mut taken = vec![false; n];
+    let mut r = Ranker::new(votes, n);
+    // The remaining fields of each chain, last to first, less the first,
+    // which is in `heads` with its score.
+    let mut chains = r.chains(&names);
+    let mut heads: Vec<(usize, usize, Score)> = Vec::with_capacity(chains.len());
+    // The index in `heads` of each field in it.
+    let mut slots = vec![usize::MAX; n];
+    for (c, chain) in chains.iter_mut().enumerate() {
+        let x = chain.pop().expect("a chain has a field");
+        slots[x] = heads.len();
+        heads.push((x, c, r.score(x)));
+    }
     let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        let mut best: Option<usize> = None;
-        let mut best_unbeaten = false;
-        for i in 0..n {
-            if taken[i] {
-                continue;
-            }
-            let unbeaten = beaten[i] == 0;
-            let better = match best {
-                None => true,
-                Some(b) => {
-                    (unbeaten && !best_unbeaten)
-                        || (unbeaten == best_unbeaten
-                            && (copeland[i] > copeland[b]
-                                || (copeland[i] == copeland[b]
-                                    && (net[i] > net[b]
-                                        || (net[i] == net[b] && fields[i].name < fields[b].name)))))
-                }
-            };
-            if better {
-                best = Some(i);
-                best_unbeaten = unbeaten;
-            }
+    let key = |&(x, _, s): &(usize, usize, Score)| {
+        let name = std::cmp::Reverse(name_rank[x]);
+        (s.beaten == 0, s.copeland, s.net, name)
+    };
+    while let Some(best) = (0..heads.len()).max_by_key(|&i| key(&heads[i])) {
+        let (x, c, score) = heads[best];
+        out.push(fields[x].clone());
+        r.taken[x] = true;
+        slots[x] = usize::MAX;
+        heads.swap_remove(best);
+        if let Some(moved) = heads.get(best) {
+            slots[moved.0] = best;
         }
-        let b = best.unwrap();
-        taken[b] = true;
-        out.push(fields[b].clone());
-        for (j, &m) in margins[b].iter().enumerate() {
-            if taken[j] {
-                continue;
+        // Take x from the scores of the other heads.
+        if heads.len() * r.places[x].len() < r.reach(x) {
+            for (y, _, s) in heads.iter_mut() {
+                s.add(r.margin(*y, x), -1);
             }
-            if m > 0 {
-                beaten[j] -= 1;
-                copeland[j] += 1;
-            } else if m < 0 {
-                copeland[j] -= 1;
-            }
-            net[j] += i64::from(m);
+        } else {
+            r.margins(x, |y, m| {
+                if let Some((_, _, s)) = heads.get_mut(slots[y]) {
+                    s.add(-m, -1);
+                }
+            });
+        }
+        if let Some(y) = chains[c].pop() {
+            slots[y] = heads.len();
+            heads.push((y, c, r.next_score(x, score, y)));
         }
     }
     out
+}
+
+/// How a field does against the remaining fields.
+#[derive(Clone, Copy, Default)]
+struct Score {
+    /// The number that beat it.
+    beaten: i64,
+    /// The number it beats less the number that beat it.
+    copeland: i64,
+    /// The sum of its margins.
+    net: i64,
+}
+
+impl Score {
+    /// Adds (or, if `n` is -1, takes away) a field against which the margin
+    /// is `m`.
+    fn add(&mut self, m: i64, n: i64) {
+        self.beaten += n * i64::from(m < 0);
+        self.copeland += n * m.signum();
+        self.net += n * m;
+    }
+}
+
+/// The state of [`rank`].
+struct Ranker<'a> {
+    /// The orders voted for and the number of votes for each.
+    orders: Vec<(&'a [u32], i64)>,
+    /// The orders each field is in, ascending, and its place in each.
+    places: Vec<Vec<(usize, usize)>>,
+    taken: Vec<bool>,
+    /// Zeros, for `margins`.
+    row: Vec<i64>,
+    /// The field for which `next_score` last saw each field.
+    seen: Vec<usize>,
+}
+
+impl<'a> Ranker<'a> {
+    fn new(votes: &'a HashMap<Vec<u32>, i64>, n: usize) -> Ranker<'a> {
+        let orders: Vec<(&[u32], i64)> = votes.iter().map(|(o, &c)| (&o[..], c)).collect();
+        let mut places = vec![Vec::new(); n];
+        for (i, (order, _)) in orders.iter().enumerate() {
+            for (at, &x) in order.iter().enumerate() {
+                places[x as usize].push((i, at));
+            }
+        }
+        Ranker {
+            orders,
+            places,
+            taken: vec![false; n],
+            row: vec![0; n],
+            seen: vec![usize::MAX; n],
+        }
+    }
+
+    /// Divides the fields, given in order of name, into chains, each last to
+    /// first.
+    fn chains(&self, names: &[usize]) -> Vec<Vec<usize>> {
+        let mut groups: HashMap<Vec<usize>, Vec<usize>> = HashMap::new();
+        for &x in names {
+            let orders = self.places[x].iter().map(|p| p.0).collect();
+            groups.entry(orders).or_default().push(x);
+        }
+        let mut chains: Vec<Vec<usize>> = Vec::new();
+        for mut group in groups.into_values() {
+            // Fields in no order all have the same score, so they stay in
+            // order of name.
+            group.sort_by_key(|&x| self.places[x].first().map(|p| p.1));
+            let start = chains.len();
+            for x in group {
+                let follows = |chain: &&mut Vec<usize>| {
+                    let last = &self.places[chain[chain.len() - 1]];
+                    last.iter().zip(&self.places[x]).all(|(a, b)| a.1 < b.1)
+                };
+                match chains[start..].iter_mut().find(follows) {
+                    Some(chain) => chain.push(x),
+                    None => chains.push(vec![x]),
+                }
+            }
+        }
+        chains.iter_mut().for_each(|c| c.reverse());
+        chains
+    }
+
+    /// The number of votes for `x` before `y` less those for `y` before `x`.
+    fn margin(&self, x: usize, y: usize) -> i64 {
+        let (mut xs, mut ys) = (&self.places[x][..], &self.places[y][..]);
+        let mut m = 0;
+        while let (Some(a), Some(b)) = (xs.first(), ys.first()) {
+            if a.0 == b.0 {
+                let count = self.orders[a.0].1;
+                m += if a.1 < b.1 { count } else { -count };
+            }
+            if a.0 <= b.0 {
+                xs = &xs[1..];
+            }
+            if b.0 <= a.0 {
+                ys = &ys[1..];
+            }
+        }
+        m
+    }
+
+    /// The total length of the orders `x` is in.
+    fn reach(&self, x: usize) -> usize {
+        self.places[x]
+            .iter()
+            .map(|p| self.orders[p.0].0.len())
+            .sum()
+    }
+
+    /// Calls `f` with each remaining field that beats `x` or that it beats,
+    /// and the margin of `x` against it.
+    fn margins(&mut self, x: usize, mut f: impl FnMut(usize, i64)) {
+        for &(i, at) in &self.places[x] {
+            let (order, count) = self.orders[i];
+            for &y in &order[..at] {
+                self.row[y as usize] -= count;
+            }
+            for &y in &order[at + 1..] {
+                self.row[y as usize] += count;
+            }
+        }
+        for &(i, _) in &self.places[x] {
+            for &y in self.orders[i].0 {
+                let y = y as usize;
+                let m = std::mem::take(&mut self.row[y]);
+                if m != 0 && !self.taken[y] {
+                    f(y, m);
+                }
+            }
+        }
+    }
+
+    fn score(&mut self, x: usize) -> Score {
+        let mut s = Score::default();
+        self.margins(x, |_, m| s.add(m, 1));
+        s
+    }
+
+    /// The score of `y`, which follows `x` in a chain, given that of `x`,
+    /// just taken.  They differ only by the fields between the two in some
+    /// order, which are usually few.
+    fn next_score(&mut self, x: usize, mut score: Score, y: usize) -> Score {
+        let pairs = self.places[x].iter().zip(&self.places[y]);
+        let between: usize = pairs.map(|(a, b)| b.1 - a.1).sum();
+        if between * self.places[y].len() > self.reach(y) {
+            return self.score(y);
+        }
+        score.add(self.margin(x, y), -1);
+        for (&(i, from), &(_, to)) in self.places[x].iter().zip(&self.places[y]) {
+            for &z in &self.orders[i].0[from + 1..to] {
+                let z = z as usize;
+                if !self.taken[z] && std::mem::replace(&mut self.seen[z], y) != y {
+                    score.add(self.margin(x, z), -1);
+                    score.add(self.margin(y, z), 1);
+                }
+            }
+        }
+        score
+    }
 }
 
 /// True if `t` is a barrier to fusion: a named or ref type, which is fused
@@ -915,5 +1083,137 @@ mod tests {
             "super([int64])"
         );
         assert_eq!(fused(&[Type::INT64]), "int64");
+    }
+
+    /// [`rank`] as Go does it, with the margins of every pair of fields.  It repeatedly takes the best
+    /// remaining field (by Copeland score, then net margin, then name) that no
+    /// remaining field beats.
+    fn go_rank(margins: &[Vec<i32>], fields: Vec<Field>) -> Vec<Field> {
+        let n = fields.len();
+        let mut copeland = vec![0i64; n];
+        let mut net = vec![0i64; n];
+        let mut beaten = vec![0i64; n];
+        for i in 0..n {
+            for (j, &m) in margins[i].iter().enumerate() {
+                if j == i {
+                    continue;
+                }
+                if m > 0 {
+                    copeland[i] += 1;
+                } else if m < 0 {
+                    copeland[i] -= 1;
+                    beaten[i] += 1;
+                }
+                net[i] += i64::from(m);
+            }
+        }
+        let mut taken = vec![false; n];
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            let mut best: Option<usize> = None;
+            let mut best_unbeaten = false;
+            for i in 0..n {
+                if taken[i] {
+                    continue;
+                }
+                let unbeaten = beaten[i] == 0;
+                let better = match best {
+                    None => true,
+                    Some(b) => {
+                        (unbeaten && !best_unbeaten)
+                            || (unbeaten == best_unbeaten
+                                && (copeland[i] > copeland[b]
+                                    || (copeland[i] == copeland[b]
+                                        && (net[i] > net[b]
+                                            || (net[i] == net[b]
+                                                && fields[i].name < fields[b].name)))))
+                    }
+                };
+                if better {
+                    best = Some(i);
+                    best_unbeaten = unbeaten;
+                }
+            }
+            let b = best.unwrap();
+            taken[b] = true;
+            out.push(fields[b].clone());
+            for (j, &m) in margins[b].iter().enumerate() {
+                if taken[j] {
+                    continue;
+                }
+                if m > 0 {
+                    beaten[j] -= 1;
+                    copeland[j] += 1;
+                } else if m < 0 {
+                    copeland[j] -= 1;
+                }
+                net[j] += i64::from(m);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn records_of_many_fields() {
+        // Records whose field names are data, with a few in common.  The
+        // margins of every pair of fields would take 40 GB.
+        let sctx = &Context::new();
+        let mut f = Fuser::new(sctx);
+        for i in 0..4 {
+            let own = (0..25_000).map(|k| format!("{i}_{k:05}"));
+            let names = own.chain(["x".into(), "y".into()]);
+            let fields = names.map(|n| Field::new(n, Type::INT64)).collect();
+            f.fuse(&sctx.must_lookup_type_record(fields)).unwrap();
+        }
+        let Some(Type::Record(fields)) = f.super_type() else {
+            panic!("not a record");
+        };
+        let names: Vec<&str> = fields.iter().map(|f| &f.name[..]).collect();
+        assert_eq!(names.len(), 100_002);
+        // Those that are first in their records are first.
+        assert_eq!(
+            names[..5],
+            ["0_00000", "1_00000", "2_00000", "3_00000", "0_00001"]
+        );
+        assert_eq!(names[100_000..], ["x", "y"]);
+    }
+
+    #[test]
+    fn rank_is_as_in_go() {
+        // A small generator (xorshift), so that failures repeat.
+        let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 32) as usize % n
+        };
+        for case in 0..3000 {
+            let n = 1 + random(if case % 100 == 0 { 400 } else { 12 });
+            // Names in an order other than that of the fields.
+            let fields: Vec<Field> = (0..n)
+                .map(|i| Field::new(format!("{}", (i * 7919 + case) % 10007), Type::INT64))
+                .collect();
+            let mut votes: HashMap<Vec<u32>, i64> = HashMap::new();
+            let mut margins = vec![vec![0i32; n]; n];
+            let (swaps, keep) = (random(n + 1), 1 + random(4));
+            for _ in 0..random(12) {
+                // Some of the fields, in order but for some swaps.
+                let mut order: Vec<u32> = (0..n as u32).filter(|_| random(4) < keep).collect();
+                for _ in 0..swaps.min(order.len()) {
+                    let (a, b) = (random(order.len()), random(order.len()));
+                    order.swap(a, b);
+                }
+                for (i, &x) in order.iter().enumerate() {
+                    for &y in &order[i + 1..] {
+                        margins[x as usize][y as usize] += 1;
+                        margins[y as usize][x as usize] -= 1;
+                    }
+                }
+                *votes.entry(order).or_default() += 1;
+            }
+            let want = go_rank(&margins, fields.clone());
+            assert!(rank(&votes, fields) == want, "case {case}: {votes:?}");
+        }
     }
 }
