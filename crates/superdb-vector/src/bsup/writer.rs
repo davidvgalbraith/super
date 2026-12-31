@@ -7,7 +7,7 @@ use std::io::Write;
 use superdb::Fuser;
 use superdb::bsup::{
     COLUMN_HEADER_SIZE, ColumnHeader, ROW_HEADER_SIZE, RowHeader, SUPER_FOOTER_SIZE,
-    SUPER_FOOTER_TRAILER, SuperFooter, ZoneMaps,
+    SUPER_FOOTER_TRAILER, SuperFooter, ZoneMaps, check_frame_size,
 };
 
 use super::encoder::DynamicEncoder;
@@ -17,6 +17,11 @@ use crate::{Any, Dynamic, pick};
 
 /// Go's `DefaultFrameCap`: the number of values after which a frame ends.
 pub const DEFAULT_FRAME_CAP: u64 = 20_000;
+
+/// About the most bytes of values in a frame of more than one value.  A frame
+/// of large values ends at this size rather than at the frame cap, as readers
+/// refuse a frame of over 2 GiB.
+const FRAME_BYTES: usize = 256 << 20;
 
 /// Go's `WriterOpts`.
 #[derive(Clone, Copy, Debug)]
@@ -73,6 +78,9 @@ impl<W: Write> Writer<W> {
 pub struct ColumnWriter<W: Write> {
     writer: W,
     dynamic: DynamicBuilder,
+    /// At least the bytes of the values in `dynamic`.
+    nbytes: usize,
+    frame_bytes: usize,
     sctx: Context,
     fuser: TypeFuser,
     size: u64,
@@ -93,6 +101,8 @@ impl<W: Write> ColumnWriter<W> {
         ColumnWriter {
             writer: w,
             dynamic: DynamicBuilder::new(),
+            nbytes: 0,
+            frame_bytes: FRAME_BYTES,
             fuser: TypeFuser::new(&sctx),
             zone_maps: ZoneMaps::new(&sctx),
             sctx,
@@ -142,25 +152,48 @@ impl<W: Write> ColumnWriter<W> {
     }
 
     /// Go's `Push`: appends the values of `vec` to the current frame, which
-    /// is written if that brings it to the frame cap.
+    /// is written if that brings it to the frame cap or if its values are
+    /// large (see [`FRAME_BYTES`]).
     pub fn push(&mut self, vec: &Any) -> superdb::Result<()> {
-        if !vec.is_empty() {
-            self.dynamic.write(vec);
-            if u64::from(self.dynamic.len()) >= self.frame_cap {
-                return self.push_frame();
-            }
+        if vec.is_empty() {
+            return Ok(());
         }
+        self.dynamic.write(vec);
+        if u64::from(self.dynamic.len()) >= self.frame_cap {
+            return self.push_frame();
+        }
+        self.nbytes += vec.heap_size();
+        if self.nbytes < self.frame_bytes {
+            return Ok(());
+        }
+        // A view counts all of the vector it's a view of, so measure the
+        // values once they're built, and keep them if they're small.
+        let built = self.dynamic.build_dynamic();
+        let nbytes = dynamic_size(&built);
+        if nbytes >= self.frame_bytes / 2 {
+            return self.write_frames(built);
+        }
+        self.dynamic.write(&built.into());
+        self.nbytes = nbytes;
         Ok(())
     }
 
     /// Go's `pushFrame`: encodes the values pushed so far into a column
-    /// frame and writes it.
+    /// frame, or several if they're large, and writes it.
     fn push_frame(&mut self) -> superdb::Result<()> {
         let vec = self.dynamic.build_dynamic();
         if vec.is_empty() {
             return Ok(());
         }
-        self.write_encoded(encode_frame(&vec)?)
+        self.write_frames(vec)
+    }
+
+    fn write_frames(&mut self, vec: Dynamic) -> superdb::Result<()> {
+        self.nbytes = 0;
+        for vec in split(vec, self.frame_bytes) {
+            self.write_encoded(encode_frame(&vec)?)?;
+        }
+        Ok(())
     }
 
     /// Writes a frame [`encode_frame`] encoded, which may have been on
@@ -209,6 +242,43 @@ impl<W: Write> ColumnWriter<W> {
     }
 }
 
+fn dynamic_size(vec: &Dynamic) -> usize {
+    size_of_val(&vec.tags[..]) + vec.values.iter().map(Any::heap_size).sum::<usize>()
+}
+
+/// `vec`, which a [`DynamicBuilder`] built, in halves, quarters, etc., of
+/// at most `max` bytes or one value each.
+fn split(vec: Dynamic, max: usize) -> Vec<Dynamic> {
+    let mut out = Vec::new();
+    let mut todo = vec![vec];
+    while let Some(vec) = todo.pop() {
+        let n = vec.tags.len() as u32;
+        if n <= 1 || dynamic_size(&vec) <= max {
+            out.push(vec);
+            continue;
+        }
+        let vec: Any = vec.into();
+        for half in [n / 2..n, 0..n / 2] {
+            let mut b = DynamicBuilder::new();
+            b.write(&pick(&vec, &half.collect::<Vec<u32>>()));
+            todo.push(b.build_dynamic());
+        }
+    }
+    out
+}
+
+/// Encodes the values of `vec` as the column frames that a [`ColumnWriter`]
+/// writes for them when they come to the frame cap: one unless they're large
+/// (see [`FRAME_BYTES`]).
+pub fn encode_frames(vec: &Any) -> superdb::Result<Vec<EncodedFrame>> {
+    let mut b = DynamicBuilder::new();
+    b.write(vec);
+    split(b.build_dynamic(), FRAME_BYTES)
+        .iter()
+        .map(encode_frame)
+        .collect()
+}
+
 /// A column frame encoded by [`encode_frame`], for
 /// [`ColumnWriter::write_encoded`] to write.
 pub struct EncodedFrame {
@@ -254,6 +324,14 @@ pub fn write_column_frame(
     let typedefs = enc.typedefs.bytes();
     let frame_size =
         (COLUMN_HEADER_SIZE + vtypes.len() + locators.len() + typedefs.len()) as u64 + data_size;
+    check_frame_size(
+        frame_size,
+        &[
+            vtypes.len() as u64,
+            locators.len() as u64,
+            typedefs.len() as u64,
+        ],
+    )?;
     let header = ColumnHeader {
         frame_size,
         fused_type: fused_id,
@@ -377,7 +455,7 @@ impl<W: Write> RowWriter<W> {
             }
         }
         self.len += u64::from(vec.len());
-        if self.len >= self.frame_cap {
+        if self.len >= self.frame_cap || self.bytes.len() >= FRAME_BYTES {
             return self.push_frame();
         }
         Ok(())
@@ -400,6 +478,7 @@ impl<W: Write> RowWriter<W> {
             typedefs_size: typedefs.len() as u64,
             control: false,
         };
+        check_frame_size(header.frame_size, &[header.typedefs_size])?;
         self.writer.write_all(&header.serialize())?;
         self.writer.write_all(&typedefs)?;
         self.writer.write_all(&self.bytes)?;
@@ -517,5 +596,103 @@ impl TypeFuser {
     fn reset(&mut self) {
         self.fuser = Fuser::new(&self.sctx);
         self.any = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::loader::FrameLoader;
+    use crate::projection::Projection;
+    use std::sync::Arc;
+    use superdb::bsup::{Frame, FrameIter, ReadAt, Seekable};
+
+    /// Strings of `len` bytes, each different.
+    fn strings(sctx: &Context, n: usize, len: usize) -> Any {
+        let vals: Vec<superdb::Value> = (0..n)
+            .map(|i| superdb::sup::parse_value(sctx, &format!("{{s:\"{i:0len$}\"}}")).unwrap())
+            .collect();
+        crate::from_values(sctx, &vals).unwrap()
+    }
+
+    /// The number of frames that a writer of `frame_bytes` writes for
+    /// `vecs`, whose values must read back in order.
+    fn count_frames(vecs: &[Any], frame_cap: u64, frame_bytes: usize) -> usize {
+        let mut w = ColumnWriter::with_cap(Vec::new(), frame_cap);
+        w.frame_bytes = frame_bytes;
+        for vec in vecs {
+            w.push(vec).unwrap();
+        }
+        let bytes: Arc<dyn ReadAt> = Arc::new(w.close().unwrap());
+        let sctx = Context::new();
+        let mut frames = Seekable::new(bytes);
+        let mut n = 0;
+        let mut got: Vec<String> = Vec::new();
+        while let Some(f) = frames.next_frame().unwrap() {
+            let Frame::Column(f) = f else {
+                continue;
+            };
+            n += 1;
+            let vec = FrameLoader::new(&sctx, f)
+                .unwrap()
+                .load(&Projection::all())
+                .unwrap();
+            got.extend((crate::to_values(&vec).unwrap().iter()).map(superdb::sup::format_value));
+        }
+        let want: Vec<String> = vecs
+            .iter()
+            .flat_map(|v| crate::to_values(v).unwrap())
+            .map(|v| superdb::sup::format_value(&v))
+            .collect();
+        assert!(got == want, "values differ");
+        n
+    }
+
+    #[test]
+    fn large_values_end_frames() {
+        let sctx = Context::new();
+        let vecs: Vec<Any> = (0..8).map(|_| strings(&sctx, 10, 1000)).collect();
+        // 80 values of about 1 KB.
+        assert_eq!(count_frames(&vecs, 1000, 1 << 20), 1);
+        assert_eq!(count_frames(&vecs, 20, 1 << 20), 4);
+        let n = count_frames(&vecs, 1000, 20 << 10);
+        assert!((4..=8).contains(&n), "{n} frames");
+        // One vector that's too large for a frame is split.
+        let n = count_frames(&[strings(&sctx, 80, 1000)], 1000, 20 << 10);
+        assert!((4..=8).contains(&n), "{n} frames");
+        // A value too large for a frame has one to itself.
+        assert_eq!(count_frames(&[strings(&sctx, 3, 1000)], 1000, 100), 3);
+    }
+
+    #[test]
+    fn views_of_large_vectors_dont_end_frames() {
+        // As a filter that keeps few values gives.
+        let sctx = Context::new();
+        let vecs: Vec<Any> = (0..50)
+            .map(|_| pick(&strings(&sctx, 100, 100), &[7]))
+            .collect();
+        assert_eq!(count_frames(&vecs, 1000, 20 << 10), 1);
+    }
+
+    #[test]
+    fn mixed_types_split_in_order() {
+        let sctx = Context::new();
+        let vals: Vec<superdb::Value> = (0..60)
+            .map(|i| match i % 3 {
+                0 => format!("{{a:{i}}}"),
+                1 => format!("\"{i:0500}\""),
+                _ => format!("[{i},null]"),
+            })
+            .map(|s| superdb::sup::parse_value(&sctx, &s).unwrap())
+            .collect();
+        let vec = crate::from_values(&sctx, &vals).unwrap();
+        assert!(count_frames(&[vec], 1000, 2 << 10) > 1);
+    }
+
+    #[test]
+    fn frames_too_large_to_read_are_errors() {
+        assert!(check_frame_size(1 << 31, &[100 << 20, 0]).is_ok());
+        assert!(check_frame_size((1 << 31) + 1, &[]).is_err());
+        assert!(check_frame_size(1 << 30, &[0, (100 << 20) + 1]).is_err());
     }
 }

@@ -342,6 +342,7 @@ impl<W: Write> Writer<W> {
         values: &[u8],
     ) -> Result<()> {
         let frame_size = (ROW_HEADER_SIZE + typedefs.len() + values.len()) as u64;
+        super::check_frame_size(frame_size, &[typedefs.len() as u64])?;
         let mut header = [0u8; ROW_HEADER_SIZE];
         header[..4].copy_from_slice(magic);
         header[4..6].copy_from_slice(&version_bytes());

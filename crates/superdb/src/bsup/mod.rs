@@ -82,6 +82,20 @@ pub(crate) const MAX_META_SIZE: u64 = 100 * 1024 * 1024;
 /// The largest super frame (the frames a super footer covers) Go reads.
 pub(crate) const MAX_SUPER_FRAME_SIZE: u64 = 256 * MAX_FRAME_SIZE;
 
+/// Returns an error if a frame of `size` bytes, whose metadata sections are
+/// of `sections` bytes, is one the readers refuse.  Writers call it before
+/// they write a frame.
+pub fn check_frame_size(size: u64, sections: &[u64]) -> crate::Result<()> {
+    let (what, size, max) = match sections.iter().max() {
+        _ if size > MAX_FRAME_SIZE => ("frame", size, MAX_FRAME_SIZE),
+        Some(&n) if n > MAX_META_SIZE => ("section of frame metadata", n, MAX_META_SIZE),
+        _ => return Ok(()),
+    };
+    Err(crate::Error::Message(format!(
+        "cannot write BSUP: {what} is {size} bytes, more than the maximum of {max}"
+    )))
+}
+
 pub(crate) fn version_bytes() -> [u8; 2] {
     ((u16::from(VERSION_MAJOR) << 10) | VERSION_MINOR).to_le_bytes()
 }
