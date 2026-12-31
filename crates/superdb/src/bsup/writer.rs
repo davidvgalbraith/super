@@ -472,6 +472,8 @@ fn column_frame(roots: Vec<(Type, Column)>, tags: &[u32], fused: &Type) -> Resul
         &frame.data,
     ];
     let size = COLUMN_HEADER_SIZE + sections.iter().map(|s| s.len()).sum::<usize>();
+    let metadata = [&sections[0], &sections[1], &sections[2]].map(|s| s.len() as u64);
+    super::check_frame_size(size as u64, &metadata)?;
     let mut out = Vec::with_capacity(size);
     out.extend_from_slice(COLUMN_MAGIC);
     out.extend_from_slice(&version_bytes());

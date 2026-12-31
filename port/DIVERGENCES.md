@@ -3838,11 +3838,16 @@ lists them as expected differences.
   frame: found 3000000000, max 2147483648").  Rust also ends a frame when
   its values take about 256 MiB of memory, and it's an error to write a
   frame that the readers would refuse (e.g., for one value of over 2 GiB).
+  And Go builds each frame, and each data object of a load, as one vector,
+  whose `uint32` offsets overflow at 4 GiB of strings.  Rust sizes the
+  values before it builds a frame, and buffers an object as vectors of no
+  more than 1 GiB.
 - Why: `super -o` and `super db load` wrote data that couldn't be read
-  back.
-- Where: `FRAME_BYTES` in `crates/superdb-vector/src/bsup/writer.rs` and
+  back, or panicked.
+- Where: `FRAME_BYTES` in `crates/superdb-vector/src/bsup/writer.rs`,
+  `LargeBuilder` in `crates/superdb-vector/src/vbuild.rs`, and
   `check_frame_size` in `crates/superdb/src/bsup/mod.rs`; tested in
-  `writer.rs`.  Frames of smaller values are as before.
+  `writer.rs` and `vbuild.rs`.  Frames of smaller values are as before.
 
 ## BSUP of constant vectors differs in bytes
 

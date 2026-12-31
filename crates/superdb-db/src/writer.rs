@@ -7,7 +7,7 @@
 //! vector column writer (`superdb_vector::bsup`) as Go's `ColumnWriter`
 //! encodes them.
 //!
-//! As in Go, the buffer is a `DynamicBuilder`, the sort orders an index
+//! As in Go, the buffer is a vector builder, the sort orders an index
 //! of its values with the runtime's [`Comparator`] (or, for a single key
 //! of integers or strings, by the keys themselves, as Go's `fastSort`), and
 //! each frame is picked from the buffer by that index.  Unlike Go, the
@@ -32,7 +32,7 @@ use superdb_runtime::expr::{BoxEval, Evaluator};
 use superdb_runtime::vio::Pusher;
 use superdb_vector::bsup::{ColumnWriter, EncodedFrame, encode_frames};
 use superdb_vector::scode::Builder;
-use superdb_vector::vbuild::DynamicBuilder;
+use superdb_vector::vbuild::LargeBuilder;
 use superdb_vector::{
     APPLY_RIP_UNIONS, Any, Kind, Missing, apply, pick, to_value, under, unlabel, value_at,
 };
@@ -78,7 +78,7 @@ pub struct Writer {
     objects: Vec<data::Object>,
     input_sorted: bool,
     /// The values pushed since the last object was written.
-    builder: DynamicBuilder,
+    builder: LargeBuilder,
     stats: ImportStats,
 }
 
@@ -91,7 +91,7 @@ impl Writer {
             rctx: rctx.clone(),
             objects: Vec::new(),
             input_sorted: false,
-            builder: DynamicBuilder::new(),
+            builder: LargeBuilder::default(),
             stats: ImportStats::default(),
         }
     }

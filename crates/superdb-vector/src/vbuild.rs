@@ -1312,6 +1312,76 @@ impl DynamicBuilder {
     }
 }
 
+/// The most bytes of values in a vector that a [`LargeBuilder`] builds.
+const LARGE_BYTES: usize = 1 << 30;
+
+/// A [`DynamicBuilder`] of any amount of values.  A vector holds no more than
+/// 4 GiB of strings, as its offsets are `u32`s, so this builds a [`Dynamic`]
+/// with more than one vector of a type when the values are large.
+pub struct LargeBuilder {
+    /// The values before those in `last`.
+    full: Vec<Dynamic>,
+    last: DynamicBuilder,
+    /// The size of the values in `last`.
+    nbytes: usize,
+    max_bytes: usize,
+    len: u32,
+}
+
+impl Default for LargeBuilder {
+    fn default() -> LargeBuilder {
+        LargeBuilder {
+            full: Vec::new(),
+            last: DynamicBuilder::new(),
+            nbytes: 0,
+            max_bytes: LARGE_BYTES,
+            len: 0,
+        }
+    }
+}
+
+impl LargeBuilder {
+    /// Appends the values of `vec`.
+    pub fn write(&mut self, vec: &Any) {
+        for (vec, size) in vec.split_by_size(self.max_bytes) {
+            if self.nbytes + size > self.max_bytes && !self.last.is_empty() {
+                self.full.push(self.last.build_dynamic());
+                self.nbytes = 0;
+            }
+            self.last.write(&vec);
+            self.nbytes += size;
+            self.len += vec.len();
+        }
+    }
+
+    /// The number of values written.
+    pub fn len(&self) -> u32 {
+        self.len
+    }
+
+    /// Returns true if no values were written.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The values written, as [`DynamicBuilder::build`] returns them unless
+    /// they're large.
+    pub fn build(mut self) -> Any {
+        if self.full.is_empty() {
+            return self.last.build();
+        }
+        self.full.push(self.last.build_dynamic());
+        let mut tags = Vec::with_capacity(self.len as usize);
+        let mut values = Vec::new();
+        for mut d in self.full {
+            let base = values.len() as u32;
+            tags.extend(d.tags.iter().map(|t| base + t));
+            values.append(&mut d.values);
+        }
+        Dynamic::new(tags, values).into()
+    }
+}
+
 /// Go's `MergeSameTypesInDynamic`: `d` with its vectors of the same type
 /// merged into one, or the one vector if they all have the same type.
 /// (Go orders the merged vectors by iterating over a map; here they're in
@@ -1391,4 +1461,47 @@ pub fn merge(tags: &[u32], vecs: &[Any]) -> Any {
         })
         .collect();
     pick(&out, &index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_builder_splits_vectors_in_order() {
+        let sctx = Context::new();
+        let vals: Vec<superdb::Value> = (0..60)
+            .map(|i| match i % 3 {
+                0 => format!("{{a:{i}}}"),
+                1 => format!("\"{i:0100}\""),
+                _ => format!("[{i},null]"),
+            })
+            .map(|s| superdb::sup::parse_value(&sctx, &s).unwrap())
+            .collect();
+        for max_bytes in [1, 1000, LARGE_BYTES] {
+            let mut b = LargeBuilder {
+                max_bytes,
+                ..Default::default()
+            };
+            for vals in vals.chunks(25) {
+                b.write(&crate::from_values(&sctx, vals).unwrap());
+            }
+            assert_eq!(b.len(), 60);
+            let vec = b.build();
+            assert_eq!(crate::to_values(&vec).unwrap(), vals);
+            let Any::Dynamic(d) = &vec else {
+                panic!("not of mixed types");
+            };
+            assert!(
+                d.values
+                    .iter()
+                    .all(|v| v.len() == 1 || v.heap_size() <= max_bytes)
+            );
+            assert_eq!(d.values.len() == 3, max_bytes == LARGE_BYTES);
+            // Picking from it, as the writer of a data object does.
+            let index: Vec<u32> = (0..60).rev().collect();
+            let want: Vec<superdb::Value> = vals.iter().rev().cloned().collect();
+            assert_eq!(crate::to_values(&pick(&vec, &index)).unwrap(), want);
+        }
+    }
 }

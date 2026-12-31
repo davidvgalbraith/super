@@ -3,7 +3,7 @@
 use std::mem::size_of;
 use std::ops::Range;
 
-use crate::{Any, Dynamic};
+use crate::{Any, Dynamic, pick};
 
 impl Any {
     /// An estimate of the bytes of memory `self` holds: the elements of
@@ -203,6 +203,29 @@ impl Any {
             Any::View(v) => shared(&v.any, &mut v.index.iter().copied()),
             _ => (0..n).map(|slot| self.value_size(slot..slot + 1)).collect(),
         })
+    }
+
+    /// `self` in pieces of at most `max` bytes, by [`Any::value_size`], or of
+    /// one value, with the size of each.
+    pub(crate) fn split_by_size(&self, max: usize) -> Vec<(Any, usize)> {
+        let size = self.value_size(0..self.len());
+        if size <= max || self.len() <= 1 {
+            return vec![(self.clone(), size)];
+        }
+        let mut out = Vec::new();
+        let (mut start, mut size) = (0, 0);
+        let mut piece = |slots: Range<u32>, size| {
+            out.push((pick(self, &slots.collect::<Vec<_>>()), size));
+        };
+        for (slot, n) in (0..).zip(self.value_sizes()) {
+            if slot > start && size + n > max {
+                piece(start..slot, size);
+                (start, size) = (slot, 0);
+            }
+            size += n;
+        }
+        piece(start..self.len(), size);
+        out
     }
 
     /// The [`Any::value_size`] of every slot if it's the same for all by

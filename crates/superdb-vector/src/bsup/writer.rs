@@ -18,9 +18,10 @@ use crate::{Any, Dynamic, pick};
 /// Go's `DefaultFrameCap`: the number of values after which a frame ends.
 pub const DEFAULT_FRAME_CAP: u64 = 20_000;
 
-/// About the most bytes of values in a frame of more than one value.  A frame
-/// of large values ends at this size rather than at the frame cap, as readers
-/// refuse a frame of over 2 GiB.
+/// The most bytes of values, by [`Any::value_size`], in a column frame of more
+/// than one value, and about the most in a row frame.  A frame of large values
+/// ends at this size rather than at the frame cap, as readers refuse a frame
+/// of over 2 GiB.
 const FRAME_BYTES: usize = 256 << 20;
 
 /// Go's `WriterOpts`.
@@ -78,7 +79,7 @@ impl<W: Write> Writer<W> {
 pub struct ColumnWriter<W: Write> {
     writer: W,
     dynamic: DynamicBuilder,
-    /// At least the bytes of the values in `dynamic`.
+    /// The size of the values in `dynamic`, by [`Any::value_size`].
     nbytes: usize,
     frame_bytes: usize,
     sctx: Context,
@@ -138,6 +139,8 @@ impl<W: Write> ColumnWriter<W> {
                 let end = (off + self.frame_cap).min(n);
                 let index: Vec<u32> = (off as u32..end as u32).collect();
                 self.push(&pick(vec, &index))?;
+                // The last of them, if they were too large for one frame.
+                self.push_frame()?;
                 off = end;
             }
         }
@@ -152,48 +155,34 @@ impl<W: Write> ColumnWriter<W> {
     }
 
     /// Go's `Push`: appends the values of `vec` to the current frame, which
-    /// is written if that brings it to the frame cap or if its values are
-    /// large (see [`FRAME_BYTES`]).
+    /// is written if that brings it to the frame cap, or before a value that
+    /// would make it too large (see [`FRAME_BYTES`]).
     pub fn push(&mut self, vec: &Any) -> superdb::Result<()> {
         if vec.is_empty() {
             return Ok(());
         }
-        self.dynamic.write(vec);
-        if u64::from(self.dynamic.len()) >= self.frame_cap {
-            return self.push_frame();
+        for (vec, size) in vec.split_by_size(self.frame_bytes) {
+            if self.nbytes + size > self.frame_bytes {
+                self.push_frame()?;
+            }
+            self.dynamic.write(&vec);
+            self.nbytes += size;
+            if u64::from(self.dynamic.len()) >= self.frame_cap {
+                self.push_frame()?;
+            }
         }
-        self.nbytes += vec.heap_size();
-        if self.nbytes < self.frame_bytes {
-            return Ok(());
-        }
-        // A view counts all of the vector it's a view of, so measure the
-        // values once they're built, and keep them if they're small.
-        let built = self.dynamic.build_dynamic();
-        let nbytes = dynamic_size(&built);
-        if nbytes >= self.frame_bytes / 2 {
-            return self.write_frames(built);
-        }
-        self.dynamic.write(&built.into());
-        self.nbytes = nbytes;
         Ok(())
     }
 
     /// Go's `pushFrame`: encodes the values pushed so far into a column
-    /// frame, or several if they're large, and writes it.
+    /// frame and writes it.
     fn push_frame(&mut self) -> superdb::Result<()> {
+        self.nbytes = 0;
         let vec = self.dynamic.build_dynamic();
         if vec.is_empty() {
             return Ok(());
         }
-        self.write_frames(vec)
-    }
-
-    fn write_frames(&mut self, vec: Dynamic) -> superdb::Result<()> {
-        self.nbytes = 0;
-        for vec in split(vec, self.frame_bytes) {
-            self.write_encoded(encode_frame(&vec)?)?;
-        }
-        Ok(())
+        self.write_encoded(encode_frame(&vec)?)
     }
 
     /// Writes a frame [`encode_frame`] encoded, which may have been on
@@ -242,40 +231,16 @@ impl<W: Write> ColumnWriter<W> {
     }
 }
 
-fn dynamic_size(vec: &Dynamic) -> usize {
-    size_of_val(&vec.tags[..]) + vec.values.iter().map(Any::heap_size).sum::<usize>()
-}
-
-/// `vec`, which a [`DynamicBuilder`] built, in halves, quarters, etc., of
-/// at most `max` bytes or one value each.
-fn split(vec: Dynamic, max: usize) -> Vec<Dynamic> {
-    let mut out = Vec::new();
-    let mut todo = vec![vec];
-    while let Some(vec) = todo.pop() {
-        let n = vec.tags.len() as u32;
-        if n <= 1 || dynamic_size(&vec) <= max {
-            out.push(vec);
-            continue;
-        }
-        let vec: Any = vec.into();
-        for half in [n / 2..n, 0..n / 2] {
-            let mut b = DynamicBuilder::new();
-            b.write(&pick(&vec, &half.collect::<Vec<u32>>()));
-            todo.push(b.build_dynamic());
-        }
-    }
-    out
-}
-
 /// Encodes the values of `vec` as the column frames that a [`ColumnWriter`]
 /// writes for them when they come to the frame cap: one unless they're large
 /// (see [`FRAME_BYTES`]).
 pub fn encode_frames(vec: &Any) -> superdb::Result<Vec<EncodedFrame>> {
-    let mut b = DynamicBuilder::new();
-    b.write(vec);
-    split(b.build_dynamic(), FRAME_BYTES)
-        .iter()
-        .map(encode_frame)
+    (vec.split_by_size(FRAME_BYTES).iter())
+        .map(|(vec, _)| {
+            let mut b = DynamicBuilder::new();
+            b.write(vec);
+            encode_frame(&b.build_dynamic())
+        })
         .collect()
 }
 
@@ -414,8 +379,16 @@ impl<W: Write> RowWriter<W> {
     }
 
     /// Go's `Push`: appends the values of `vec` to the current frame, which
-    /// is written if that brings it to the frame cap.
+    /// is written if that brings it to the frame cap or if its values are
+    /// large (see [`FRAME_BYTES`]).
     pub fn push(&mut self, vec: &Any) -> superdb::Result<()> {
+        for (vec, _) in vec.split_by_size(FRAME_BYTES) {
+            self.push_piece(&vec)?;
+        }
+        Ok(())
+    }
+
+    fn push_piece(&mut self, vec: &Any) -> superdb::Result<()> {
         self.fuser.fuse_vec(vec)?;
         self.superfuser.fuse_vec(vec)?;
         // The type of each value, looked up when the first value of each
@@ -662,6 +635,17 @@ mod tests {
         assert!((4..=8).contains(&n), "{n} frames");
         // A value too large for a frame has one to itself.
         assert_eq!(count_frames(&[strings(&sctx, 3, 1000)], 1000, 100), 3);
+    }
+
+    #[test]
+    fn repeated_large_values_end_frames() {
+        // A constant's value is in memory once but may be written for each
+        // slot, as when values that differ follow it.
+        let sctx = Context::new();
+        let one = strings(&sctx, 1, 1000);
+        let vecs = [crate::Const::new(one, 80).into(), strings(&sctx, 10, 1000)];
+        let n = count_frames(&vecs, 1000, 20 << 10);
+        assert!((5..=8).contains(&n), "{n} frames");
     }
 
     #[test]
