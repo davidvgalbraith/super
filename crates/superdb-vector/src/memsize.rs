@@ -3,6 +3,7 @@
 use std::mem::size_of;
 use std::ops::Range;
 
+use crate::bytes::BytesTable;
 use crate::{Any, Dynamic, pick};
 
 impl Any {
@@ -150,12 +151,7 @@ impl Any {
             Any::Const(v) => n * v.any.value_size(0..1),
             Any::Dict(v) => match v.any.fixed_value_size() {
                 Some(size) => n * size,
-                None => {
-                    let mut slots = v.index[lo..hi].iter().map(|&i| u32::from(i));
-                    repeated_sizes(&v.any, &mut slots)
-                        .map(|(size, count)| size * count)
-                        .sum()
-                }
+                None => dict_size(&v.any, v.index[lo..hi].iter().copied()),
             },
             Any::View(v) => match v.any.fixed_value_size() {
                 Some(size) => n * size,
@@ -251,21 +247,103 @@ impl Any {
     }
 }
 
-/// The size of the values of `any` at `index`, whose slots are often
-/// adjacent, as in a view of part of a vector, or the same, as in one of a
-/// value copied to all the elements of an array.
+/// The most slots of an array's values that [`view_size`] gathers at once.
+const GATHER: usize = 1 << 16;
+
+/// The size of the values of `any` at `index`.  It goes a vector at a time
+/// rather than a slot at a time, as the slots of a sort's views are in no
+/// order and there may be many of them.
 fn view_size(any: &Any, index: &[u32]) -> usize {
-    let mut size = 0;
-    let mut rest = index;
-    while let Some((&slot, after)) = rest.split_first() {
-        let same = after.iter().take_while(|&&i| i == slot).count();
-        let adjacent = (after.iter().zip(slot + 1..))
-            .take_while(|(i, want)| **i == *want)
-            .count();
-        size += any.value_size(slot..slot + 1 + adjacent as u32) * (same + 1);
-        rest = &after[same.max(adjacent)..];
+    if let Some(size) = any.fixed_value_size() {
+        return index.len() * size;
     }
-    size
+    let Some(&first) = index.first() else {
+        return 0;
+    };
+    // As in a view of part of a vector, or of one value.
+    if index.iter().zip(first..).all(|(&i, want)| i == want) {
+        return any.value_size(first..first + index.len() as u32);
+    }
+    let n = index.len();
+    crate::stack::grow(|| match any {
+        Any::String(v) => SLOT * n + bytes_size(&v.table, index),
+        Any::Bytes(v) => SLOT * n + bytes_size(&v.table, index),
+        Any::Record(v) => {
+            let fields = v.fields.iter().map(|f| view_size(f, index));
+            fields.sum::<usize>().max(SLOT * n)
+        }
+        Any::Array(v) => SLOT * n + lists_size(&v.offsets, &v.values, index),
+        Any::Set(v) => SLOT * n + lists_size(&v.offsets, &v.values, index),
+        Any::Map(v) => {
+            SLOT * n
+                + lists_size(&v.offsets, &v.keys, index)
+                + lists_size(&v.offsets, &v.values, index)
+        }
+        Any::Union(v) => dynamic_view_size(v.dynamic(), index),
+        Any::Dynamic(v) => dynamic_view_size(v, index),
+        Any::Error(v) => view_size(&v.vals, index),
+        Any::Named(v) => view_size(&v.any, index),
+        Any::Super(v) => view_size(&v.values, index),
+        Any::Option(v) => view_size(&v.any, index),
+        Any::NoRip(v) => view_size(&v.any, index),
+        Any::Dict(v) => dict_size(&v.any, index.iter().map(|&i| v.index[i as usize])),
+        Any::View(v) => {
+            let index: Vec<u32> = index.iter().map(|&i| v.index[i as usize]).collect();
+            view_size(&v.any, &index)
+        }
+        _ => index.iter().map(|&i| any.value_size(i..i + 1)).sum(),
+    })
+}
+
+fn bytes_size(table: &BytesTable, index: &[u32]) -> usize {
+    index.iter().map(|&i| table.byte_count(i..i + 1)).sum()
+}
+
+/// The size of the values of a dictionary of `any` at `index`.
+fn dict_size(any: &Any, index: impl Iterator<Item = u8>) -> usize {
+    let mut counts = [0usize; 256];
+    index.for_each(|i| counts[usize::from(i)] += 1);
+    (0..any.len())
+        .zip(counts)
+        .filter(|&(_, count)| count > 0)
+        .map(|(slot, count)| count * any.value_size(slot..slot + 1))
+        .sum()
+}
+
+/// The size of the elements in `values` of the lists at `index`, where
+/// `offsets` has the start of each list.
+fn lists_size(offsets: &[u32], values: &Any, index: &[u32]) -> usize {
+    let range = |i: u32| offsets[i as usize]..offsets[i as usize + 1];
+    if let Some(size) = values.fixed_value_size() {
+        return size * index.iter().map(|&i| range(i).len()).sum::<usize>();
+    }
+    let mut size = 0;
+    let mut slots: Vec<u32> = Vec::new();
+    // A list may be repeated many times, as one copied to all the elements
+    // of an array is, so its elements are measured once.
+    for run in index.chunk_by(|a, b| a == b) {
+        let r = range(run[0]);
+        if run.len() > 1 || r.len() > GATHER {
+            size += run.len() * values.value_size(r);
+            continue;
+        }
+        slots.extend(r);
+        if slots.len() > GATHER {
+            size += view_size(values, &slots);
+            slots.clear();
+        }
+    }
+    size + view_size(values, &slots)
+}
+
+fn dynamic_view_size(d: &Dynamic, index: &[u32]) -> usize {
+    let forward = d.forward_tag_map();
+    let mut slots = vec![Vec::new(); d.values.len()];
+    for &i in index {
+        slots[d.tags[i as usize] as usize].push(forward[i as usize]);
+    }
+    let sizes = d.values.iter().zip(&slots).map(|(v, s)| view_size(v, s));
+    SLOT * index.len() + sizes.sum::<usize>()
 }
 
 /// The size of the value of `any` at each of `slots`, and how many times in a
@@ -361,5 +439,53 @@ mod tests {
         // Shared values count each time.
         let copies = pick(&all, &[9; 5]);
         assert_eq!(copies.value_size(0..5), 5 * all.value_size(9..10));
+    }
+
+    #[test]
+    fn view_sizes_add_up_in_any_order() {
+        let sctx = Context::new();
+        let vals: Vec<superdb::Value> = (0..600usize)
+            .map(|i| {
+                let s = "x".repeat(i * 7 % 23);
+                let tags = vec![format!("\"{s}\""); i % 4].join(",");
+                match i % 5 {
+                    0 => format!("{{s:\"{s}\",tags:[{tags}],o:{{n:{i}}}}}"),
+                    1 => format!("[{i},\"{s}\",[{tags}]]"),
+                    2 => format!("map{{\"{s}\":[{tags}]}}"),
+                    3 => format!("error({{e:\"{s}\",m:set[\"{s}\",{i}]}})"),
+                    _ => format!("\"{s}\""),
+                }
+            })
+            .map(|s| superdb::sup::parse_value(&sctx, &s).unwrap())
+            .collect();
+        let all = crate::from_values(&sctx, &vals).unwrap();
+        let n = all.len();
+        let sizes = all.value_sizes();
+        // All in another order, some repeated in turn or in runs, and few.
+        let indexes: [Vec<u32>; 4] = [
+            (0..n).map(|i| i * 77 % n).collect(),
+            (0..n).map(|i| i % 7 * 31).collect(),
+            (0..n).rev().map(|i| i / 9).collect(),
+            vec![500, 3],
+        ];
+        for index in &indexes {
+            let want: usize = index.iter().map(|&i| sizes[i as usize]).sum();
+            assert_eq!(view_size(&all, index), want);
+            let view = pick(&all, index);
+            assert_eq!(view.value_size(0..view.len()), want);
+            // A view of a view.
+            let twice: Vec<u32> = (0..view.len()).rev().collect();
+            assert_eq!(view_size(&view, &twice), want);
+        }
+        // A dictionary of values of different sizes.
+        let strings = pick(&all, &[4, 9, 14]);
+        let index: Vec<u8> = (0..300).map(|i| (i * i % 3) as u8).collect();
+        let mut counts = vec![0; 3];
+        index.iter().for_each(|&i| counts[usize::from(i)] += 1);
+        let dict: Any = crate::Dict::new(strings, index, counts).into();
+        let want: usize = dict.value_sizes().iter().sum();
+        assert_eq!(dict.value_size(0..300), want);
+        let order: Vec<u32> = (0..300).map(|i| i * 7 % 300).collect();
+        assert_eq!(view_size(&dict, &order), want);
     }
 }

@@ -1127,7 +1127,8 @@ impl Database for Connection {
         let err = Arc::new(Mutex::new(None));
         let opts = superdb::bsup::WriterOptions {
             frame_values: usize::MAX,
-            frame_bytes: usize::MAX,
+            // Readers refuse a frame of over 2 GiB.
+            frame_bytes: 256 << 20,
             column_frames: true,
             ..Default::default()
         };
