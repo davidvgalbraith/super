@@ -2,6 +2,7 @@
 //!
 //! Go source: `vector/array.go`.
 
+use crate::memsize::MaxLen;
 use crate::scode::Builder;
 use crate::types::Type;
 use crate::{Any, format};
@@ -16,6 +17,7 @@ pub struct Array {
     pub offsets: Vec<u32>,
     /// The elements.
     pub values: Any,
+    pub(crate) max_len: MaxLen,
 }
 
 impl Array {
@@ -25,6 +27,7 @@ impl Array {
             typ,
             offsets,
             values,
+            max_len: MaxLen::default(),
         }
     }
 

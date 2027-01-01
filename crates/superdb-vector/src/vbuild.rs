@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 
 use crate::bitvec::Bits;
+use crate::memsize::SLOT;
 use crate::scode::{Addr, Prefix};
 use crate::types::{
     Context, OPTION_NONE_TAG, OPTION_SOME_TAG, Primitive, Type, TypeView, inner_type,
@@ -39,6 +40,11 @@ pub trait Builder: Send {
     /// Returns a vector of the values written, after which the builder
     /// mustn't be used.
     fn build(&mut self) -> Any;
+    /// The size of the `n` values written, by [`Any::value_size`], found
+    /// without visiting them.
+    fn size(&self, n: u32) -> usize {
+        SLOT * n as usize
+    }
 }
 
 /// Go's `vbuild.New`: a builder of vectors of type `typ`.
@@ -81,6 +87,13 @@ impl Builder for TypedBuilder {
             return TypeOnly::new(self.typ.clone(), self.len).into();
         }
         self.builder.build()
+    }
+
+    fn size(&self, n: u32) -> usize {
+        if self.type_only {
+            return SLOT * n as usize;
+        }
+        crate::stack::grow(|| self.builder.size(n))
     }
 }
 
@@ -199,6 +212,7 @@ fn new_builder(typ: &Type) -> Box<dyn Builder> {
         TypeView::Union(types) => Box::new(UnionBuilder {
             typ: typ.clone(),
             values: types.iter().map(new).collect(),
+            lens: vec![0; types.len()],
             rle_or_tags: None,
         }),
         TypeView::Enum(_) => Box::new(EnumBuilder {
@@ -562,6 +576,18 @@ impl Builder for BytesBuilder {
         // value: a constant of no values whose value is empty.
         self.build_state(state)
     }
+
+    fn size(&self, n: u32) -> usize {
+        SLOT * n as usize
+            + match &self.state {
+                Bytesish::Const { val, len } => val.as_ref().map_or(0, Vec::len) * *len as usize,
+                Bytesish::Dict { table, counts, .. } => (0..)
+                    .zip(counts)
+                    .map(|(i, &count)| table.bytes(i).len() * count as usize)
+                    .sum(),
+                Bytesish::Flat(table) => table.raw_bytes().len(),
+            }
+    }
 }
 
 impl BytesBuilder {
@@ -829,6 +855,11 @@ impl Builder for RecordBuilder {
             .collect();
         Record::new(self.typ.clone(), fields, self.len).into()
     }
+
+    fn size(&self, n: u32) -> usize {
+        let fields = self.fields.iter().map(|b| b.size(n));
+        fields.sum::<usize>().max(SLOT * n as usize)
+    }
 }
 
 /// Go's `arraySetBuilder`.
@@ -866,6 +897,10 @@ impl Builder for ArraySetBuilder {
             TypeView::Array(_) => Array::new(self.typ.clone(), offsets, vec).into(),
             _ => Set::new(self.typ.clone(), offsets, vec).into(),
         }
+    }
+
+    fn size(&self, n: u32) -> usize {
+        SLOT * n as usize + self.inner.size(self.len)
     }
 }
 
@@ -918,6 +953,10 @@ impl Builder for MapBuilder {
         )
         .into()
     }
+
+    fn size(&self, n: u32) -> usize {
+        SLOT * n as usize + self.keys.size(self.len) + self.vals.size(self.len)
+    }
 }
 
 /// Go's `unionBuilder`, which puts the vectors of the union in the order
@@ -925,6 +964,8 @@ impl Builder for MapBuilder {
 struct UnionBuilder {
     typ: Type,
     values: Vec<Box<dyn Builder>>,
+    /// The number of values written to each of `values`.
+    lens: Vec<u32>,
     rle_or_tags: Option<Vec<u32>>,
 }
 
@@ -957,6 +998,7 @@ impl Builder for UnionBuilder {
                 && !v.is_empty()
             {
                 crate::stack::grow(|| self.values[k].write(v));
+                self.lens[k] += v.len();
             }
         }
     }
@@ -975,6 +1017,11 @@ impl Builder for UnionBuilder {
         } else {
             Union::new(self.typ.clone(), tags, vals).into()
         }
+    }
+
+    fn size(&self, n: u32) -> usize {
+        let values = self.values.iter().zip(&self.lens).map(|(b, &n)| b.size(n));
+        SLOT * n as usize + values.sum::<usize>()
     }
 }
 
@@ -1103,6 +1150,10 @@ impl Builder for ErrorBuilder {
         let vals = crate::stack::grow(|| self.vals.build());
         Error::new(self.typ.clone(), vals).into()
     }
+
+    fn size(&self, n: u32) -> usize {
+        self.vals.size(n)
+    }
 }
 
 /// Go's `namedBuilder` and `refBuilder`, which make the builder of the
@@ -1133,6 +1184,10 @@ impl Builder for NamedBuilder {
             None => Empty::new(self.inner.clone()).into(),
         };
         Named::new(self.typ.clone(), vec).into()
+    }
+
+    fn size(&self, n: u32) -> usize {
+        self.vals.as_ref().map_or(0, |b| b.size(n))
     }
 }
 
@@ -1165,6 +1220,10 @@ impl Builder for SuperBuilder {
         let values = crate::stack::grow(|| self.vals.build());
         let sctx = self.sctx.take().unwrap_or_default();
         Super::new(&sctx, self.typ.clone(), values, &self.subtypes).into()
+    }
+
+    fn size(&self, n: u32) -> usize {
+        self.vals.size(n)
     }
 }
 
@@ -1221,6 +1280,15 @@ impl Builder for OptionBuilder {
         )
         .into()
     }
+
+    fn size(&self, n: u32) -> usize {
+        let some = self.values.size(n - self.nones);
+        match self.nones {
+            0 => some,
+            nones if nones == n => SLOT * n as usize,
+            nones => SLOT * n as usize + some + SLOT * nones as usize,
+        }
+    }
 }
 
 /// Go's `DynamicBuilder`: builds a [`Dynamic`] of vectors of any types,
@@ -1229,6 +1297,8 @@ impl Builder for OptionBuilder {
 pub struct DynamicBuilder {
     tags: Vec<u32>,
     values: Vec<Box<dyn Builder>>,
+    /// The number of values written to each of `values`.
+    lens: Vec<u32>,
     types: Vec<Type>,
     which: HashMap<Type, u32>,
 }
@@ -1271,6 +1341,7 @@ impl DynamicBuilder {
             None => {
                 let i = self.values.len() as u32;
                 self.values.push(new(&typ));
+                self.lens.push(0);
                 self.types.push(typ.clone());
                 self.which.insert(typ, i);
                 i
@@ -1278,6 +1349,7 @@ impl DynamicBuilder {
         };
         if !vec.is_empty() {
             self.values[i as usize].write(vec);
+            self.lens[i as usize] += vec.len();
         }
         i
     }
@@ -1290,6 +1362,18 @@ impl DynamicBuilder {
     /// Returns true if no values were written.
     pub fn is_empty(&self) -> bool {
         self.tags.is_empty()
+    }
+
+    /// The size of the values written, by [`Any::value_size`], found without
+    /// visiting them.
+    pub(crate) fn size(&self) -> usize {
+        let values = self.values.iter().zip(&self.lens).map(|(b, &n)| b.size(n));
+        let tags = if self.values.len() > 1 {
+            self.tags.len()
+        } else {
+            0
+        };
+        SLOT * tags + values.sum::<usize>()
     }
 
     /// Go's `BuildDynamic`: a [`Dynamic`] of the values written, after
@@ -1322,11 +1406,12 @@ pub struct LargeBuilder {
     /// The values before those in `last`.
     full: Vec<Dynamic>,
     last: DynamicBuilder,
-    /// The size of the values in `last`.
+    /// The size of the values in `full`.
+    full_bytes: usize,
+    /// No less than the size of the values in `last`.
     nbytes: usize,
     max_bytes: usize,
     len: u32,
-    size: usize,
 }
 
 impl Default for LargeBuilder {
@@ -1334,10 +1419,10 @@ impl Default for LargeBuilder {
         LargeBuilder {
             full: Vec::new(),
             last: DynamicBuilder::new(),
+            full_bytes: 0,
             nbytes: 0,
             max_bytes: LARGE_BYTES,
             len: 0,
-            size: 0,
         }
     }
 }
@@ -1345,21 +1430,31 @@ impl Default for LargeBuilder {
 impl LargeBuilder {
     /// Appends the values of `vec`.
     pub fn write(&mut self, vec: &Any) {
+        self.len += vec.len();
+        let bound = vec.size_bound();
+        if self.nbytes.saturating_add(bound) > self.max_bytes {
+            self.nbytes = self.last.size();
+        }
+        if self.nbytes.saturating_add(bound) <= self.max_bytes {
+            self.last.write(vec);
+            self.nbytes += bound;
+            return;
+        }
         for (vec, size) in vec.split_by_size(self.max_bytes) {
             if self.nbytes + size > self.max_bytes && !self.last.is_empty() {
                 self.full.push(self.last.build_dynamic());
+                self.full_bytes += self.nbytes;
                 self.nbytes = 0;
             }
             self.last.write(&vec);
             self.nbytes += size;
-            self.len += vec.len();
-            self.size += size;
         }
     }
 
-    /// The size of the values written, by [`Any::value_size`].
-    pub fn size(&self) -> usize {
-        self.size
+    /// Returns true if the size of the values written, by
+    /// [`Any::value_size`], is at least `size`.
+    pub fn is_at_least(&self, size: usize) -> bool {
+        self.full_bytes + self.nbytes >= size && self.full_bytes + self.last.size() >= size
     }
 
     /// The number of values written.
@@ -1474,6 +1569,46 @@ pub fn merge(tags: &[u32], vecs: &[Any]) -> Any {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builder_size_is_that_of_what_it_builds() {
+        let sctx = Context::new();
+        let value = |i: usize| {
+            let s = "x".repeat(i * 7 % 23);
+            match i % 6 {
+                0 => format!("{{s:\"{s}\",n:{i},l:[\"{s}\",\"{i}\"]}}"),
+                1 => format!("[{i},\"{s}\",[\"{s}\"]]"),
+                2 => format!("map{{\"{s}\":[\"{i}\"]}}"),
+                3 => format!("error({{e:\"{s}\"}})"),
+                4 => format!("\"{s}{i}\""),
+                _ => "\"same\"".to_string(),
+            }
+        };
+        let vals: Vec<superdb::Value> = (0..3000)
+            .map(|i| superdb::sup::parse_value(&sctx, &value(i)).unwrap())
+            .collect();
+        let all = crate::from_values(&sctx, &vals).unwrap();
+        let of_type = |k: u32| {
+            pick(
+                &all,
+                &(0..all.len()).filter(|i| i % 6 == k).collect::<Vec<_>>(),
+            )
+        };
+        let constant: Any = Const::new(pick(&all, &[4]), 50).into();
+        let mut vecs: Vec<Vec<Any>> = (0..6).map(|k| vec![of_type(k)]).collect();
+        vecs.push(vec![constant.clone()]);
+        vecs.push(vec![constant.clone(), pick(&all, &[10, 4, 10])]);
+        vecs.push(vec![constant, of_type(4)]);
+        vecs.push(vec![all.clone(), pick(&all, &[7, 2900, 7, 12])]);
+        for vecs in &vecs {
+            let mut b = DynamicBuilder::new();
+            assert_eq!(b.size(), 0);
+            vecs.iter().for_each(|v| b.write(v));
+            let size = b.size();
+            let built = b.build();
+            assert_eq!(size, built.value_size(0..built.len()));
+        }
+    }
 
     #[test]
     fn large_builder_splits_vectors_in_order() {

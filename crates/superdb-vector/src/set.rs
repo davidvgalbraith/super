@@ -2,6 +2,7 @@
 //!
 //! Go source: `vector/set.go`.
 
+use crate::memsize::MaxLen;
 use crate::scode::{self, Builder};
 use crate::types::Type;
 use crate::{Any, pick};
@@ -16,6 +17,7 @@ pub struct Set {
     pub offsets: Vec<u32>,
     /// The elements.
     pub values: Any,
+    pub(crate) max_len: MaxLen,
 }
 
 impl Set {
@@ -25,6 +27,7 @@ impl Set {
             typ,
             offsets,
             values,
+            max_len: MaxLen::default(),
         }
     }
 

@@ -3,6 +3,7 @@
 //! Go source: `vector/map.go`.
 
 use crate::Any;
+use crate::memsize::MaxLen;
 use crate::scode::{self, Builder};
 use crate::types::Type;
 
@@ -18,6 +19,7 @@ pub struct Map {
     pub keys: Any,
     /// The values.
     pub values: Any,
+    pub(crate) max_len: MaxLen,
 }
 
 impl Map {
@@ -28,6 +30,7 @@ impl Map {
             offsets,
             keys,
             values,
+            max_len: MaxLen::default(),
         }
     }
 

@@ -144,7 +144,7 @@ impl Writer {
         }
         self.builder.write(vec);
         if u64::from(self.builder.len()) >= self.table.config.object_cap
-            || self.builder.size() >= self.max_bytes
+            || self.builder.is_at_least(self.max_bytes)
         {
             return self.flush(false);
         }

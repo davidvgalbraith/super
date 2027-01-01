@@ -24,6 +24,10 @@ pub const DEFAULT_FRAME_CAP: u64 = 20_000;
 /// of over 2 GiB.
 const FRAME_BYTES: usize = 256 << 20;
 
+/// The most that values copied to be measured may come to, as a vector holds
+/// no more than 4 GiB of strings.
+const COPY_BYTES: usize = 3 << 30;
+
 /// Go's `WriterOpts`.
 #[derive(Clone, Copy, Debug)]
 pub struct WriterOpts {
@@ -79,7 +83,7 @@ impl<W: Write> Writer<W> {
 pub struct ColumnWriter<W: Write> {
     writer: W,
     dynamic: DynamicBuilder,
-    /// The size of the values in `dynamic`, by [`Any::value_size`].
+    /// No less than the size of the values in `dynamic`.
     nbytes: usize,
     frame_bytes: usize,
     sctx: Context,
@@ -161,15 +165,54 @@ impl<W: Write> ColumnWriter<W> {
         if vec.is_empty() {
             return Ok(());
         }
+        // Measuring values is slow if they're in no order, as a sort's are,
+        // so it's done only if the frame may be large.
+        let mut bound = vec.size_bound();
+        if self.nbytes.saturating_add(bound) > self.frame_bytes {
+            self.nbytes = self.dynamic.size();
+            bound = vec.close_size_bound();
+        }
+        if self.nbytes.saturating_add(bound) <= self.frame_bytes {
+            self.nbytes += bound;
+            return self.write(vec);
+        }
+        // The bound may be far too high, as when one of the values is large.
+        // Copied, the values are quick to measure.
+        if self.nbytes <= self.frame_bytes / 2 && bound <= COPY_BYTES {
+            self.dynamic.write(vec);
+            self.nbytes = self.dynamic.size();
+            if self.nbytes <= self.frame_bytes {
+                return self.end_full_frame();
+            }
+            let vec = self.dynamic.build_dynamic().into();
+            self.nbytes = 0;
+            return self.push_measured(&vec);
+        }
+        self.push_measured(vec)
+    }
+
+    /// Appends the values of `vec`, ending the frame before a value that
+    /// would make it too large.  `nbytes` must be exact.
+    fn push_measured(&mut self, vec: &Any) -> superdb::Result<()> {
         for (vec, size) in vec.split_by_size(self.frame_bytes) {
             if self.nbytes + size > self.frame_bytes {
                 self.push_frame()?;
             }
-            self.dynamic.write(&vec);
             self.nbytes += size;
-            if u64::from(self.dynamic.len()) >= self.frame_cap {
-                self.push_frame()?;
-            }
+            self.write(&vec)?;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, vec: &Any) -> superdb::Result<()> {
+        self.dynamic.write(vec);
+        self.end_full_frame()
+    }
+
+    /// Writes the current frame if it's at the frame cap.
+    fn end_full_frame(&mut self) -> superdb::Result<()> {
+        if u64::from(self.dynamic.len()) >= self.frame_cap {
+            return self.push_frame();
         }
         Ok(())
     }
@@ -235,13 +278,16 @@ impl<W: Write> ColumnWriter<W> {
 /// writes for them when they come to the frame cap: one unless they're large
 /// (see [`FRAME_BYTES`]).
 pub fn encode_frames(vec: &Any) -> superdb::Result<Vec<EncodedFrame>> {
-    (vec.split_by_size(FRAME_BYTES).iter())
-        .map(|(vec, _)| {
-            let mut b = DynamicBuilder::new();
-            b.write(vec);
-            encode_frame(&b.build_dynamic())
-        })
-        .collect()
+    let encode = |vec: &Any| {
+        let mut b = DynamicBuilder::new();
+        b.write(vec);
+        encode_frame(&b.build_dynamic())
+    };
+    if vec.size_bound() <= FRAME_BYTES || vec.close_size_bound() <= FRAME_BYTES {
+        return Ok(vec![encode(vec)?]);
+    }
+    let pieces = vec.split_by_size(FRAME_BYTES);
+    pieces.iter().map(|(vec, _)| encode(vec)).collect()
 }
 
 /// A column frame encoded by [`encode_frame`], for
@@ -382,6 +428,9 @@ impl<W: Write> RowWriter<W> {
     /// is written if that brings it to the frame cap or if its values are
     /// large (see [`FRAME_BYTES`]).
     pub fn push(&mut self, vec: &Any) -> superdb::Result<()> {
+        if vec.size_bound() <= FRAME_BYTES || vec.close_size_bound() <= FRAME_BYTES {
+            return self.push_piece(vec);
+        }
         for (vec, _) in vec.split_by_size(FRAME_BYTES) {
             self.push_piece(&vec)?;
         }
@@ -656,6 +705,23 @@ mod tests {
             .map(|_| pick(&strings(&sctx, 100, 100), &[7]))
             .collect();
         assert_eq!(count_frames(&vecs, 1000, 20 << 10), 1);
+    }
+
+    #[test]
+    fn one_large_value_doesnt_end_frames() {
+        // The bound on the size of each view is over the limit, but not the
+        // size of the values.
+        let sctx = Context::new();
+        let large = strings(&sctx, 1, 9000);
+        let mut b = DynamicBuilder::new();
+        b.write(&strings(&sctx, 50, 10));
+        b.write(&large);
+        let vec = b.build();
+        let vecs: Vec<Any> = (0..20).map(|i| pick(&vec, &[i + 9, i, 40])).collect();
+        assert_eq!(count_frames(&vecs, 1000, 20 << 10), 1);
+        // Small vectors before it are still counted.
+        let vecs = [strings(&sctx, 12, 1000), pick(&vec, &[50, 3]), large];
+        assert_eq!(count_frames(&vecs, 1000, 20 << 10), 2);
     }
 
     #[test]

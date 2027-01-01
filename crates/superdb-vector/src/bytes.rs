@@ -3,6 +3,7 @@
 //!
 //! Go source: `vector/bytes.go`.
 
+use crate::memsize::MaxLen;
 use crate::{Any, format};
 
 /// A vector of byte sequences.
@@ -70,6 +71,7 @@ pub fn bytes_value(val: &Any, slot: u32) -> &[u8] {
 pub struct BytesTable {
     offsets: Vec<u32>,
     bytes: Vec<u8>,
+    max_len: MaxLen,
 }
 
 impl BytesTable {
@@ -83,10 +85,19 @@ impl BytesTable {
         (self.offsets[slots.end as usize] - self.offsets[slots.start as usize]) as usize
     }
 
+    /// The length of the longest value.
+    pub(crate) fn max_len(&self) -> usize {
+        self.max_len.get(&self.offsets)
+    }
+
     /// Go's `NewBytesTable`: `offsets` has one more element than the table
     /// has values.
     pub fn new(offsets: Vec<u32>, bytes: Vec<u8>) -> BytesTable {
-        BytesTable { offsets, bytes }
+        BytesTable {
+            offsets,
+            bytes,
+            max_len: MaxLen::default(),
+        }
     }
 
     /// Go's `NewBytesTableEmpty`.
@@ -96,6 +107,7 @@ impl BytesTable {
         BytesTable {
             offsets,
             bytes: Vec::new(),
+            max_len: MaxLen::default(),
         }
     }
 
@@ -171,6 +183,7 @@ impl BytesTable {
 
     /// Empties the table, retaining its storage.
     pub fn reset(&mut self) {
+        self.max_len = MaxLen::default();
         self.offsets.clear();
         self.offsets.push(0);
         self.bytes.clear();

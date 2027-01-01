@@ -2,6 +2,8 @@
 //!
 //! Go source: `vector/record.go`.
 
+use std::sync::OnceLock;
+
 use crate::scode::Builder;
 use crate::types::{Type, TypeView, record_fields, view};
 use crate::{Any, push_view_or_const};
@@ -14,6 +16,8 @@ pub struct Record {
     /// The vector of each field.
     pub fields: Vec<Any>,
     pub(crate) len: u32,
+    /// [`Any::max_value_size`], once it has been found.
+    pub(crate) max_size: OnceLock<usize>,
 }
 
 impl Record {
@@ -23,6 +27,7 @@ impl Record {
             typ,
             fields,
             len: length,
+            max_size: OnceLock::new(),
         }
     }
 
