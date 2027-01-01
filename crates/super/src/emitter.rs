@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{JoinHandle, spawn};
 
 use superdb::{Context, Value};
-use superdb_runtime::op::refuse::{can_refuse, refuse};
+use superdb_runtime::op::fuse_again::{can_fuse_again, fuse_again};
 use superdb_sio::anyio::{self, BoxWriter, WriterOpts};
 use superdb_sio::uri::Uri;
 use superdb_vector::Any;
@@ -59,17 +59,17 @@ impl Output for WriterOutput {
     }
 }
 
-/// The most vectors that a [`RefusingWriter`] fuses at once.
-const MAX_REFUSING: usize = 4;
+/// The most vectors that a [`FusingWriter`] fuses at once.
+const MAX_FUSING: usize = 4;
 
-/// Passes vectors to a writer once they're fused again (see [`refuse`]),
+/// Passes vectors to a writer once they're fused again (see [`fuse_again`]),
 /// which takes longer than making or writing them, so it's done on threads.
-struct RefusingWriter {
+struct FusingWriter {
     writer: BoxWriter<'static>,
     pending: VecDeque<JoinHandle<Any>>,
 }
 
-impl RefusingWriter {
+impl FusingWriter {
     /// Writes the vectors being fused, in order, until at most `max` are left.
     fn drain(&mut self, max: usize) -> Result<(), superdb_sio::Error> {
         while self.pending.len() > max {
@@ -81,7 +81,7 @@ impl RefusingWriter {
     }
 }
 
-impl superdb_sio::Writer for RefusingWriter {
+impl superdb_sio::Writer for FusingWriter {
     fn write(&mut self, val: &Value) -> Result<(), superdb_sio::Error> {
         self.drain(0)?;
         self.writer.write(val)
@@ -93,13 +93,13 @@ impl superdb_sio::Writer for RefusingWriter {
     }
 
     fn push(&mut self, vec: &Any) -> Result<(), superdb_sio::Error> {
-        if !can_refuse(vec) {
+        if !can_fuse_again(vec) {
             self.drain(0)?;
             return self.writer.push(vec);
         }
-        self.drain(MAX_REFUSING - 1)?;
+        self.drain(MAX_FUSING - 1)?;
         let vec = vec.clone();
-        self.pending.push_back(spawn(move || refuse(&vec)));
+        self.pending.push_back(spawn(move || fuse_again(&vec)));
         Ok(())
     }
 
@@ -349,7 +349,7 @@ fn open_writer(
     let shared = Shared(Arc::new(Mutex::new(stream)));
     let mut writer = anyio::new_writer(sctx, shared.clone(), opts).map_err(sio_err)?;
     if opts.format == "bsup" && !opts.bsup_rows {
-        writer = Box::new(RefusingWriter {
+        writer = Box::new(FusingWriter {
             writer,
             pending: VecDeque::new(),
         });

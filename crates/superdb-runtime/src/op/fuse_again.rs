@@ -4,7 +4,7 @@
 
 use superdb::Fuser;
 use superdb_vector::types::{TypeView, view};
-use superdb_vector::{Any, Kind, merge_same_types};
+use superdb_vector::{Any, Kind, merge_same_types, pick};
 
 use crate::context::Context;
 use crate::expr::function::fuse::Upcast;
@@ -29,13 +29,17 @@ const MAX_VALUES_PER_COLUMN: usize = 4;
 /// longer than they save.
 const MAX_TYPES: usize = 512;
 
+/// The number of values whose types are counted first, since defusing them all
+/// only to find more than [`MAX_TYPES`] can take as long as writing them.
+const SAMPLE_LEN: u32 = 1024;
+
 /// Whether `vec` has records of many types, any of which are fused, for
-/// [`refuse`] to fuse to one.
+/// [`fuse_again`] to fuse to one.
 ///
 /// Each batch of JSON has a fused type of its own, so a vector of sorted JSON
 /// has records of about as many types as the input has batches, and a BSUP
 /// frame of them would have a full set of columns for each.
-pub fn can_refuse(vec: &Any) -> bool {
+pub fn can_fuse_again(vec: &Any) -> bool {
     let Any::Dynamic(d) = vec else {
         return false;
     };
@@ -48,22 +52,27 @@ pub fn can_refuse(vec: &Any) -> bool {
         && leaf_columns(vec, min_columns) > min_columns
 }
 
-/// `vec`, for which [`can_refuse`] is true, with its records superfused to one
+/// `vec`, for which [`can_fuse_again`] is true, with its records superfused to one
 /// type, or as it is if that would take too long.
-pub fn refuse(vec: &Any) -> Any {
-    try_refuse(vec).unwrap_or_else(|| vec.clone())
+pub fn fuse_again(vec: &Any) -> Any {
+    try_fuse_again(vec).unwrap_or_else(|| vec.clone())
 }
 
-fn try_refuse(vec: &Any) -> Option<Any> {
+fn try_fuse_again(vec: &Any) -> Option<Any> {
     // The types made on the way go in a context that's freed with the result
     // rather than the query's.
     let rctx = Context::new(superdb::Context::new());
     let mut defuser = SuperDefuse::new(&rctx);
+    if vec.len() > SAMPLE_LEN {
+        let step = vec.len() / SAMPLE_LEN;
+        let index: Vec<u32> = (0..SAMPLE_LEN).map(|i| i * step).collect();
+        let sample = merge_same_types(&defuser.eval(&pick(vec, &index)));
+        if vectors(&sample).len() > MAX_TYPES {
+            return None;
+        }
+    }
     let defused = merge_same_types(&defuser.eval(vec));
-    let vecs = match &defused {
-        Any::Dynamic(d) => &d.values[..],
-        v => std::slice::from_ref(v),
-    };
+    let vecs = vectors(&defused);
     // A value that isn't of its subtype defuses to an error.
     if vecs.len() > MAX_TYPES || vecs.iter().any(|v| v.kind() != Kind::Record) {
         return None;
@@ -74,6 +83,14 @@ fn try_refuse(vec: &Any) -> Option<Any> {
     }
     let fused = Upcast::new(&rctx).cast(&defused, &fuser.fused_type()?)?;
     Some(merge_same_types(&fused))
+}
+
+/// The vectors of a Dynamic, or the one vector that `vec` is.
+fn vectors(vec: &Any) -> &[Any] {
+    match vec {
+        Any::Dynamic(d) => &d.values,
+        v => std::slice::from_ref(v),
+    }
 }
 
 fn is_record(vec: &Any) -> bool {

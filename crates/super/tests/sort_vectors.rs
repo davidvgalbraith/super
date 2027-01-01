@@ -299,7 +299,7 @@ const FIELDS: &[&str] = &[
 /// Sorted files that were each fused, as JSON is, have the values, types and
 /// order in BSUP, for which they're fused again, that they have in SUP.
 #[test]
-fn refused_records_are_the_same() {
+fn records_fused_again_are_the_same() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     for seed in 0..10 {

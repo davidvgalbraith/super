@@ -6934,6 +6934,6 @@ merging duplicate members.
   and slower to read than the sort's input.  Rust's `super` fuses the records
   of such a vector to one type before writing it.  The values, their types and
   their order don't change, but `-superfused` shows the new type.
-- Where: `crates/superdb-runtime/src/op/refuse.rs`, called by
+- Where: `crates/superdb-runtime/src/op/fuse_again.rs`, called by
   `crates/super/src/emitter.rs`.  Checked by
-  `ztests/bsup/ztests/refuse-sorted.yaml`.
+  `ztests/bsup/ztests/fuse-sorted-again.yaml`.
