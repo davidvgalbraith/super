@@ -30,7 +30,7 @@ use superdb_runtime::expr::dot::new_dotted_expr;
 use superdb_runtime::expr::sortcmp::{Comparator, SortExpr};
 use superdb_runtime::expr::{BoxEval, Evaluator};
 use superdb_runtime::vio::Pusher;
-use superdb_vector::bsup::{ColumnWriter, EncodedFrame, encode_frame};
+use superdb_vector::bsup::{ColumnWriter, EncodedFrame, encode_frames};
 use superdb_vector::scode::Builder;
 use superdb_vector::vbuild::DynamicBuilder;
 use superdb_vector::{
@@ -332,8 +332,9 @@ fn write_super_frame(
         .min(frames.len());
     if workers <= 1 {
         for frame in &frames {
-            w.write_encoded(encode_picked(vec, frame).map_err(sup_error)?)
-                .map_err(sup_error)?;
+            for f in encode_picked(vec, frame).map_err(sup_error)? {
+                w.write_encoded(f).map_err(sup_error)?;
+            }
         }
     } else {
         // Each worker takes the next frame, picks and encodes it, and
@@ -369,8 +370,9 @@ fn write_super_frame(
                     };
                     done.insert(i, f);
                 };
-                w.write_encoded(frame.map_err(sup_error)?)
-                    .map_err(sup_error)?;
+                for f in frame.map_err(sup_error)? {
+                    w.write_encoded(f).map_err(sup_error)?;
+                }
             }
             Ok(())
         })?;
@@ -382,11 +384,10 @@ fn write_super_frame(
 }
 
 /// Encodes the values of `vec` at `index` as a column frame, as Go's
-/// `ColumnWriter` encodes the vector it builds of them.
-fn encode_picked(vec: &Any, index: &[u32]) -> superdb::Result<EncodedFrame> {
-    let mut b = DynamicBuilder::new();
-    b.write(&pick(vec, index));
-    encode_frame(&b.build_dynamic())
+/// `ColumnWriter` encodes the vector it builds of them, or as several if
+/// they're large.
+fn encode_picked(vec: &Any, index: &[u32]) -> superdb::Result<Vec<EncodedFrame>> {
+    encode_frames(&pick(vec, index))
 }
 
 /// Counts the bytes written through it.

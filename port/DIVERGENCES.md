@@ -3830,6 +3830,20 @@ lists them as expected differences.
   `crates/super/src/db/mod.rs` (`copy_query`).
 - Issue: [#5237](https://github.com/superdb/super/issues/5237)
 
+## BSUP writer: frames too large to read (Go bug, fixed in Rust)
+
+- What: Go ends a frame only when it has the frame cap of values, however
+  large they are, so 10,000 values of 300 KB make a frame of 3 GB, which
+  is written without an error but which both readers refuse ("column
+  frame: found 3000000000, max 2147483648").  Rust also ends a frame when
+  its values take about 256 MiB of memory, and it's an error to write a
+  frame that the readers would refuse (e.g., for one value of over 2 GiB).
+- Why: `super -o` and `super db load` wrote data that couldn't be read
+  back.
+- Where: `FRAME_BYTES` in `crates/superdb-vector/src/bsup/writer.rs` and
+  `check_frame_size` in `crates/superdb/src/bsup/mod.rs`; tested in
+  `writer.rs`.  Frames of smaller values are as before.
+
 ## BSUP of constant vectors differs in bytes
 
 - What: BSUP output (the default) of values that the runtime makes

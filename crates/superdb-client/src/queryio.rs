@@ -367,7 +367,8 @@ fn now() -> i64 {
         .map_or(0, |d| d.as_nanos() as i64)
 }
 
-/// A BSUP writer of column frames, one per batch, with control messages
+/// A BSUP writer of column frames, one per batch (or more if its values are
+/// large), with control messages
 /// marshaled with simple type names (Go's `queryio.BSUPWriter`).
 pub struct BsupWriter<W: Write> {
     writer: Option<superdb::bsup::Writer<W>>,
@@ -379,7 +380,8 @@ impl<W: Write> BsupWriter<W> {
     pub fn new(w: W) -> BsupWriter<W> {
         let opts = superdb::bsup::WriterOptions {
             frame_values: usize::MAX,
-            frame_bytes: usize::MAX,
+            // Readers refuse a frame of over 2 GiB.
+            frame_bytes: 256 << 20,
             column_frames: true,
             ..Default::default()
         };
@@ -397,7 +399,7 @@ impl<W: Write> BsupWriter<W> {
             .ok_or_else(|| superdb_sio::Error::new("write after close"))
     }
 
-    /// Writes `vals` in a frame of their own.
+    /// Writes `vals` in a frame of their own, or more if they're large.
     pub fn write_batch(&mut self, vals: &[Value]) -> std::result::Result<(), superdb_sio::Error> {
         let w = self.writer()?;
         for v in vals {
