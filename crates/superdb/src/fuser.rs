@@ -752,6 +752,46 @@ impl FieldOrderer {
 /// voted for and the number of votes for each: it repeatedly takes the best
 /// remaining field (by Copeland score, then net margin, then name) that no
 /// remaining field beats.
+fn rank(votes: &HashMap<Vec<u32>, i64>, fields: Vec<Field>) -> Vec<Field> {
+    match sole_order(votes, fields.len()) {
+        Some(order) => order.into_iter().map(|i| fields[i].clone()).collect(),
+        None => rank_by_score(votes, fields),
+    }
+}
+
+/// The order of `n` fields that [`rank`] would compute, in linear time, if
+/// the orders voted for agree and allow only one: if the graph that joins
+/// the adjacent fields of each has a single topological order.  Each field
+/// then beats the next, so the first remaining is always the only one
+/// unbeaten.
+fn sole_order(votes: &HashMap<Vec<u32>, i64>, n: usize) -> Option<Vec<usize>> {
+    let mut nexts = vec![Vec::new(); n];
+    let mut indegree = vec![0usize; n];
+    for order in votes.keys() {
+        for pair in order.windows(2) {
+            nexts[pair[0] as usize].push(pair[1] as usize);
+            indegree[pair[1] as usize] += 1;
+        }
+    }
+    let mut ready: Vec<usize> = (0..n).filter(|&x| indegree[x] == 0).collect();
+    let mut out = Vec::with_capacity(n);
+    while let Some(x) = ready.pop() {
+        if !ready.is_empty() {
+            return None;
+        }
+        out.push(x);
+        for &y in &nexts[x] {
+            indegree[y] -= 1;
+            if indegree[y] == 0 {
+                ready.push(y);
+            }
+        }
+    }
+    // A cycle leaves fields out.
+    (out.len() == n).then_some(out)
+}
+
+/// [`rank`] for any votes.
 ///
 /// A record may have many thousands of fields, as when its field names are
 /// data, so this avoids scoring every field against every other.  If two
@@ -759,7 +799,7 @@ impl FieldOrderer {
 /// the other and does as well or better against any third, so it's taken
 /// first.  The fields are thus divided into chains of such fields, and only
 /// the first remaining field of each chain has a score.
-fn rank(votes: &HashMap<Vec<u32>, i64>, fields: Vec<Field>) -> Vec<Field> {
+fn rank_by_score(votes: &HashMap<Vec<u32>, i64>, fields: Vec<Field>) -> Vec<Field> {
     let n = fields.len();
     let mut names: Vec<usize> = (0..n).collect();
     names.sort_by(|&a, &b| fields[a].name.cmp(&fields[b].name));
@@ -834,7 +874,7 @@ impl Score {
     }
 }
 
-/// The state of [`rank`].
+/// The state of [`rank_by_score`].
 struct Ranker<'a> {
     /// The orders voted for and the number of votes for each.
     orders: Vec<(&'a [u32], i64)>,
@@ -1085,7 +1125,7 @@ mod tests {
         assert_eq!(fused(&[Type::INT64]), "int64");
     }
 
-    /// The old [`rank`], which scores every pair of fields.
+    /// Go's rankByMargins, which scores every pair of fields.
     fn go_rank(margins: &[Vec<i32>], fields: Vec<Field>) -> Vec<Field> {
         let n = fields.len();
         let mut copeland = vec![0i64; n];
@@ -1177,6 +1217,20 @@ mod tests {
     }
 
     #[test]
+    fn sole_orders() {
+        let sole = |n, orders: &[&[u32]]| {
+            let votes = orders.iter().map(|o| (o.to_vec(), 1)).collect();
+            sole_order(&votes, n)
+        };
+        assert_eq!(sole(3, &[&[2, 0, 1]]), Some(vec![2, 0, 1]));
+        assert_eq!(sole(3, &[&[0, 1], &[1, 2], &[0, 2]]), Some(vec![0, 1, 2]));
+        // Fields 1 and 2 could be in either order.
+        assert_eq!(sole(3, &[&[0, 1], &[0, 2]]), None);
+        // The orders disagree.
+        assert_eq!(sole(3, &[&[0, 1, 2], &[0, 2, 1]]), None);
+    }
+
+    #[test]
     fn rank_is_as_in_go() {
         // A small generator (xorshift), so that failures repeat.
         let mut x = 0x9e37_79b9_7f4a_7c15_u64;
@@ -1186,6 +1240,7 @@ mod tests {
             x ^= x << 17;
             (x >> 32) as usize % n
         };
+        let mut sole = 0;
         for case in 0..3000 {
             let n = 1 + random(if case % 100 == 0 { 400 } else { 12 });
             // Names in an order other than that of the fields.
@@ -1211,7 +1266,12 @@ mod tests {
                 *votes.entry(order).or_default() += 1;
             }
             let want = go_rank(&margins, fields.clone());
+            sole += usize::from(sole_order(&votes, n).is_some());
+            let by_score = rank_by_score(&votes, fields.clone());
+            assert!(by_score == want, "case {case}: {votes:?}");
             assert!(rank(&votes, fields) == want, "case {case}: {votes:?}");
         }
+        // Both ways of ranking were tested.
+        assert!((100..2900).contains(&sole), "{sole}");
     }
 }
