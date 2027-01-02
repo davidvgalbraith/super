@@ -27,6 +27,7 @@ use crate::bsupio::{self, Pushdown};
 use crate::context::Context;
 use crate::error::{Error, Result};
 use crate::expr::sortcmp::{Comparator, SortKeys};
+use crate::op::fuse_again::fuse_again;
 use crate::op::sort::gather;
 use crate::vio::Puller;
 
@@ -127,8 +128,12 @@ impl MergeSort {
         // A column frame costs something for each column of each type of
         // its values, a row frame for each value, so values of more
         // columns than a frame has values (e.g., wide records of many
-        // types) go in row frames.
-        let rows = leaf_columns(vec, chunk) > chunk;
+        // types) go in row frames, unless fusing them again leaves fewer, going
+        // by the first frame.
+        let rows = leaf_columns(vec, chunk) > chunk && {
+            let first: Vec<u32> = (0..vec.len().min(chunk as u32)).collect();
+            leaf_columns(&fuse_again(&pick(vec, &first)), chunk) > chunk
+        };
         match write_frames(&self.rctx, &file, vec, chunk, rows) {
             Ok(()) => {}
             Err(e) if self.rctx.err().is_err() => return Err(e),
@@ -287,7 +292,8 @@ impl MergeSort {
 
 /// Writes the values of `vec` to `file` as BSUP, in frames of `chunk`
 /// values, each of which is a chunk read back: column frames, or row
-/// frames if `rows`.  Stops if the query is canceled.
+/// frames if `rows`.  Values in column frames are fused again (see
+/// [`fuse_again`]).  Stops if the query is canceled.
 fn write_frames(rctx: &Context, file: &File, vec: &Any, chunk: usize, rows: bool) -> Result<()> {
     let opts = WriterOpts {
         frame_cap: chunk as u64,
@@ -300,7 +306,9 @@ fn write_frames(rctx: &Context, file: &File, vec: &Any, chunk: usize, rows: bool
         rctx.err()?;
         let end = (off + chunk as u32).min(n);
         let index: Vec<u32> = (off..end).collect();
-        w.push(&pick(vec, &index)).map_err(bsup_err)?;
+        let vec = pick(vec, &index);
+        w.push(&if rows { vec } else { fuse_again(&vec) })
+            .map_err(bsup_err)?;
         off = end;
     }
     let w = w.close().map_err(bsup_err)?;

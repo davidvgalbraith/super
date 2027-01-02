@@ -1,4 +1,6 @@
-//! Fusing the records of a vector that are of many fused types to one.
+//! Fusing the records of a vector that are of many fused types to one, which
+//! is done to what's written in column frames: `super`'s BSUP output, the
+//! objects of a table, and the runs that a sort spills.
 //!
 //! This isn't in Go: see "sorted records are fused again" in DIVERGENCES.md.
 
@@ -52,13 +54,16 @@ pub fn can_fuse_again(vec: &Any) -> bool {
         && leaf_columns(vec, min_columns) > min_columns
 }
 
-/// `vec`, for which [`can_fuse_again`] is true, with its records superfused to one
-/// type, or as it is if that would take too long.
+/// `vec` with its records superfused to one type, or as it is if
+/// [`can_fuse_again`] is false or that would take too long.
 pub fn fuse_again(vec: &Any) -> Any {
     try_fuse_again(vec).unwrap_or_else(|| vec.clone())
 }
 
 fn try_fuse_again(vec: &Any) -> Option<Any> {
+    if !can_fuse_again(vec) {
+        return None;
+    }
     // The types made on the way go in a context that's freed with the result
     // rather than the query's.
     let rctx = Context::new(superdb::Context::new());

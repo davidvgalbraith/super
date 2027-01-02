@@ -1,0 +1,23 @@
+# Each JSON file is read as records of a fused type of its own.  Many of them
+# loaded into a sorted table are fused to one type, unless the table's primary
+# key has other values in it.
+script: |
+  super db init -q test
+  super db attach -q test
+  for i in $(seq 10 25); do
+    echo "{\"n\":$i,\"r\":{\"a\":$i},\"a\":1} {\"n\":$((i+20)),\"r\":{\"a\":\"$i\"},\"b$i\":\"x\"}" > $i.json
+  done
+  super -s -c "sort n" ??.json > want.sup
+  for key in n r; do
+    super db create -q -orderby $key by_$key
+    super db load -q -use by_$key ??.json
+    super db -s -c "from by_$key | sort n" | diff want.sup -
+    id=$(super db -f line -c "from :tables | where name=='by_$key' | values id")
+    echo by_$key $(super dev bsup -s -locators test/$id/data/*.bsup | grep -cE '^\{Path:"[0-9]*",')
+  done
+
+outputs:
+  - name: stdout
+    data: |
+      by_n 1
+      by_r 16

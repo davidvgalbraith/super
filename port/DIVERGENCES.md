@@ -6931,9 +6931,14 @@ merging duplicate members.
 - What: each batch of JSON has a fused type of its own, so a vector of sorted
   JSON has records of about as many types as the input has batches.  Go's BSUP
   writer gives a frame a full set of columns for each, so the file is bigger
-  and slower to read than the sort's input.  Rust's `super` fuses the records
-  of such a vector to one type before writing it.  The values, their types and
-  their order don't change, but `-superfused` shows the new type.
+  and slower to read than the sort's input.  Rust fuses the records of such a
+  vector to one type before writing it to a BSUP file, to a table, or to a file
+  that a sort spills.  The values, their types and their order don't change,
+  but `-superfused` shows the new type.  A table's records aren't fused again
+  if its primary key is a container or option, since `get` may miss a key with
+  fused values in it.
 - Where: `crates/superdb-runtime/src/op/fuse_again.rs`, called by
-  `crates/super/src/emitter.rs`.  Checked by
-  `ztests/bsup/ztests/fuse-sorted-again.yaml`.
+  `crates/super/src/emitter.rs`, `crates/superdb-db/src/writer.rs` and
+  `crates/superdb-runtime/src/op/spill.rs`.  Checked by
+  `ztests/bsup/ztests/fuse-sorted-again.yaml` and
+  `ztests/db/ztests/load-fuse-again.yaml`.
