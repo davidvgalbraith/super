@@ -89,7 +89,8 @@ and can be disabled with `-color false`.
 By default, [BSUP](../formats/bsup.md) output is written as column frames,
 which let a reader read only the columns it needs.  The `-rows` flag writes
 row frames instead.  The `-framecap` flag sets the target number of values
-in each frame (default 10000).
+in each frame (default 10000).  A frame of large values ends before that, when
+its values take about 256 MiB of memory.
 
 ## Pipeline-friendly Formats
 

@@ -110,7 +110,7 @@ impl Any {
 
 /// The bytes counted for a value of a type whose values are all small, and
 /// for each value in addition to the values in it.
-const SLOT: usize = 8;
+pub(crate) const SLOT: usize = 8;
 
 impl Any {
     /// An estimate of the bytes that the values in `slots` would take if

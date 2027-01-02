@@ -9,5 +9,5 @@ mod writer;
 
 pub use writer::{
     ColumnWriter, DEFAULT_FRAME_CAP, EncodedFrame, RowWriter, Writer, WriterOpts, encode_frame,
-    new_writer, write_column_frame,
+    encode_frames, new_writer, write_column_frame,
 };
