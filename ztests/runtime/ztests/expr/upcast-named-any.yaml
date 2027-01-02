@@ -1,0 +1,15 @@
+# A value whose type names any needs no change to be of that type in the
+# fused type.
+script: |
+  super -s -superfused -c 'type foo=any values {k:1::foo},{k:5} | superfuse'
+  super -s -c 'type foo=any values {k:1::foo},{k:5} | fuse'
+
+outputs:
+  - name: stdout
+    data: |
+      type foo=super(all)
+      {k:super(1::any::foo::(foo|int64),<foo>)}
+      {k:super(5::(foo|int64),<int64>)}
+      type foo=super(all)
+      {k:1::any::foo}
+      {k:5::(foo|int64)}

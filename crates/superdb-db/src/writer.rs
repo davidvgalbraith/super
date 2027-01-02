@@ -29,9 +29,11 @@ use superdb_runtime::context::Context;
 use superdb_runtime::expr::dot::new_dotted_expr;
 use superdb_runtime::expr::sortcmp::{Comparator, SortExpr};
 use superdb_runtime::expr::{BoxEval, Evaluator};
+use superdb_runtime::op::fuse_again::fuse_again;
 use superdb_runtime::vio::Pusher;
 use superdb_vector::bsup::{ColumnWriter, EncodedFrame, encode_frame};
 use superdb_vector::scode::Builder;
+use superdb_vector::types::{TypeView, view};
 use superdb_vector::vbuild::DynamicBuilder;
 use superdb_vector::{
     APPLY_RIP_UNIONS, Any, Kind, Missing, apply, pick, to_value, under, unlabel, value_at,
@@ -272,7 +274,13 @@ impl Writer {
         }
         let uri = object.uri(self.table.data_path());
         let out = self.table.engine().put(&uri)?;
-        let (out, size, typ) = write_super_frame(out, vec, index, self.table.config.frame_cap)?;
+        let config = &self.table.config;
+        // A lookup may miss a key with values in it that are fused.
+        let fuse = config.sort_keys.first().is_none_or(|key| {
+            let keys = new_sort_key_expr(&self.rctx, &key.path).eval(vec);
+            !may_be_nested(&keys)
+        });
+        let (out, size, typ) = write_super_frame(out, vec, index, config.frame_cap, fuse)?;
         // Nothing is visible until the object is closed, so a failure
         // above (or a cancellation) leaves no object.
         out.close()?;
@@ -307,12 +315,14 @@ const MAX_FRAMES_IN_FLIGHT: usize = 4;
 ///
 /// The frames are picked and encoded on up to MAX_FRAMES_IN_FLIGHT
 /// threads, a frame per thread at a time, and written in order, so the
-/// bytes are those of Go's writer.
+/// bytes are those of Go's writer, unless `fuse` is true and a frame's
+/// records are fused again (see [`fuse_again`]).
 fn write_super_frame(
     out: Box<dyn storage::Writer>,
     vec: &Any,
     index: &[u32],
     frame_cap: u64,
+    fuse: bool,
 ) -> Result<(Box<dyn storage::Writer>, u64, Option<Type>)> {
     let written = Rc::new(Cell::new(0));
     let counter = Counter {
@@ -332,7 +342,7 @@ fn write_super_frame(
         .min(frames.len());
     if workers <= 1 {
         for frame in &frames {
-            w.write_encoded(encode_picked(vec, frame).map_err(sup_error)?)
+            w.write_encoded(encode_picked(vec, frame, fuse).map_err(sup_error)?)
                 .map_err(sup_error)?;
         }
     } else {
@@ -349,7 +359,7 @@ fn write_super_frame(
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(frame) = frames.get(i) else { break };
                         // The writer stopped (on an error): stop too.
-                        if tx.send((i, encode_picked(vec, frame))).is_err() {
+                        if tx.send((i, encode_picked(vec, frame, fuse))).is_err() {
                             break;
                         }
                     }
@@ -382,11 +392,39 @@ fn write_super_frame(
 }
 
 /// Encodes the values of `vec` at `index` as a column frame, as Go's
-/// `ColumnWriter` encodes the vector it builds of them.
-fn encode_picked(vec: &Any, index: &[u32]) -> superdb::Result<EncodedFrame> {
+/// `ColumnWriter` encodes the vector it builds of them.  If `fuse`, they're
+/// fused again first.
+fn encode_picked(vec: &Any, index: &[u32], fuse: bool) -> superdb::Result<EncodedFrame> {
+    let mut vec = pick(vec, index);
+    if fuse {
+        vec = fuse_again(&vec);
+    }
     let mut b = DynamicBuilder::new();
-    b.write(&pick(vec, index));
+    b.write(&vec);
     encode_frame(&b.build_dynamic())
+}
+
+/// Whether any of `keys` may have other values in it.
+fn may_be_nested(keys: &Any) -> bool {
+    fn nested(t: &Type) -> bool {
+        match view(t) {
+            TypeView::Record(_)
+            | TypeView::Array(_)
+            | TypeView::Set(_)
+            | TypeView::Map(..)
+            | TypeView::Error(_)
+            | TypeView::Option(_) => true,
+            TypeView::Union(types) => types.iter().any(nested),
+            TypeView::Named(_, t) | TypeView::Ref(_, t) | TypeView::Super(t) => {
+                *t == Type::ALL || nested(t)
+            }
+            _ => false,
+        }
+    }
+    match keys {
+        Any::Dynamic(d) => d.values.iter().any(may_be_nested),
+        keys => nested(&keys.typ()),
+    }
 }
 
 /// Counts the bytes written through it.
@@ -716,7 +754,7 @@ mod tests {
             let engine = MockEngine::new();
             let uri = Uri::parse("/o.bsup").unwrap();
             let (out, size, typ) =
-                write_super_frame(engine.put(&uri).unwrap(), &vec, &index, cap).unwrap();
+                write_super_frame(engine.put(&uri).unwrap(), &vec, &index, cap, true).unwrap();
             out.close().unwrap();
             let got = get(&engine, &uri).unwrap();
             let mut w = ColumnWriter::with_cap(Vec::new(), cap);

@@ -1,11 +1,14 @@
 //! Output destinations (Go's `sio/emitter` over the local storage
 //! engine): standard output or a file, or files split by type or size.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufWriter, Write};
+use std::panic::resume_unwind;
 use std::sync::{Arc, Mutex};
+use std::thread::{JoinHandle, spawn};
 
 use superdb::{Context, Value};
+use superdb_runtime::op::fuse_again::{can_fuse_again, fuse_again};
 use superdb_sio::anyio::{self, BoxWriter, WriterOpts};
 use superdb_sio::uri::Uri;
 use superdb_vector::Any;
@@ -53,6 +56,57 @@ impl Output for WriterOutput {
 
     fn close(&mut self) -> Result<(), String> {
         self.writer.close().map_err(sio_err)
+    }
+}
+
+/// The most vectors that a [`FusingWriter`] fuses at once.
+const MAX_FUSING: usize = 4;
+
+/// Passes vectors to a writer once they're fused again (see [`fuse_again`]),
+/// which takes longer than making or writing them, so it's done on threads.
+struct FusingWriter {
+    writer: BoxWriter<'static>,
+    pending: VecDeque<JoinHandle<Any>>,
+}
+
+impl FusingWriter {
+    /// Writes the vectors being fused, in order, until at most `max` are left.
+    fn drain(&mut self, max: usize) -> Result<(), superdb_sio::Error> {
+        while self.pending.len() > max {
+            let vec = self.pending.pop_front().expect("a pending vector").join();
+            self.writer
+                .push(&vec.unwrap_or_else(|e| resume_unwind(e)))?;
+        }
+        Ok(())
+    }
+}
+
+impl superdb_sio::Writer for FusingWriter {
+    fn write(&mut self, val: &Value) -> Result<(), superdb_sio::Error> {
+        self.drain(0)?;
+        self.writer.write(val)
+    }
+
+    fn write_batch(&mut self, vals: &[Value]) -> Result<(), superdb_sio::Error> {
+        self.drain(0)?;
+        self.writer.write_batch(vals)
+    }
+
+    fn push(&mut self, vec: &Any) -> Result<(), superdb_sio::Error> {
+        if !can_fuse_again(vec) {
+            self.drain(0)?;
+            return self.writer.push(vec);
+        }
+        self.drain(MAX_FUSING - 1)?;
+        let vec = vec.clone();
+        self.pending.push_back(spawn(move || fuse_again(&vec)));
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<(), superdb_sio::Error> {
+        // Close the writer even if a write fails.
+        let res = self.drain(0);
+        self.writer.close().and(res)
     }
 }
 
@@ -293,7 +347,13 @@ fn open_writer(
     opts: &WriterOpts,
 ) -> Result<Box<dyn Output>, String> {
     let shared = Shared(Arc::new(Mutex::new(stream)));
-    let writer = anyio::new_writer(sctx, shared.clone(), opts).map_err(sio_err)?;
+    let mut writer = anyio::new_writer(sctx, shared.clone(), opts).map_err(sio_err)?;
+    if opts.format == "bsup" && !opts.bsup_rows {
+        writer = Box::new(FusingWriter {
+            writer,
+            pending: VecDeque::new(),
+        });
+    }
     Ok(Box::new(FlushingOutput {
         inner: WriterOutput { writer },
         stream: shared,

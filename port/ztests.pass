@@ -38,6 +38,7 @@ bsup/ztests/dynamic-same-type.yaml  3a2bd70e
 bsup/ztests/empty-file.yaml/2  1e458b5b
 bsup/ztests/error-index-out-of-range.yaml  e63b346d
 bsup/ztests/framecap.yaml  8182852b
+bsup/ztests/fuse-sorted-again.yaml  7867a5a6
 bsup/ztests/grep-pushdown.yaml  6025e93b
 bsup/ztests/issue-4074.yaml  16627dfb
 bsup/ztests/issue-7061.yaml  e1d7652e
@@ -781,6 +782,7 @@ db/ztests/get.yaml  87308e82
 db/ztests/import-check.yaml  068d1108
 db/ztests/is-ok-filter-race.yaml  56711d9c
 db/ztests/issue-2784.yaml  5e789f33
+db/ztests/load-fuse-again.yaml  e7e21d37
 db/ztests/load-map-strict.yaml  404b28b6
 db/ztests/load-parquet.yaml  d22755ba
 db/ztests/log.yaml  220ae594
@@ -1442,6 +1444,7 @@ runtime/ztests/expr/unnest-expr-nested.yaml  6200c43f
 runtime/ztests/expr/unnest-expr-null.yaml  394d3e21
 runtime/ztests/expr/unnest-expr-outer-vars.yaml  571c3ea3
 runtime/ztests/expr/unnest-expr.yaml  f44a01f3
+runtime/ztests/expr/upcast-named-any.yaml  3dcddd50
 runtime/ztests/op/aggregate/agg-exprs.yaml/1  614bfe97
 runtime/ztests/op/aggregate/agg-exprs.yaml/2  0b7c7874
 runtime/ztests/op/aggregate/agg-exprs.yaml/3  d745d7e4

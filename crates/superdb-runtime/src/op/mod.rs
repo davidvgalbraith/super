@@ -51,6 +51,7 @@ pub mod filescan;
 pub mod filter;
 pub mod fork;
 pub mod fuse;
+pub mod fuse_again;
 pub mod hashjoin;
 pub mod head;
 pub mod infer;

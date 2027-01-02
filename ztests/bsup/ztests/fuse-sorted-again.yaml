@@ -1,0 +1,28 @@
+# Each JSON file is read as records of a fused type of its own.  Many of them
+# sorted together are fused to one type, whether or not the sort spills.  A few
+# are left as they are.
+script: |
+  vectors() {
+    super dev bsup -s -locators $1 | sed -nE 's/^\{Path:"([0-9]*)",Type:(<.*>),Length:.*/\2/p'
+  }
+  for i in $(seq 10 25); do
+    echo "{\"n\":$i,\"a\":1} {\"n\":$((i+20)),\"b$((i%3))\":\"x\"}" > $i.json
+  done
+  super -s -c "sort n" ??.json > want.sup
+  for mem in 1GiB 1B; do
+    super -sortmem $mem -o out.bsup -c "sort n" ??.json
+    super -s out.bsup | diff want.sup -
+    vectors out.bsup
+  done
+  echo ===
+  super -o few.bsup -c "sort n" 10.json 11.json
+  vectors few.bsup
+
+outputs:
+  - name: stdout
+    data: |
+      <{n:int64,a:super(int64|missing),b0:super(string|missing),b1:super(string|missing),b2:super(string|missing)}>
+      <{n:int64,a:super(int64|missing),b0:super(string|missing),b1:super(string|missing),b2:super(string|missing)}>
+      ===
+      <{n:int64,a:super(int64|missing),b1:super(string|missing)}>
+      <{n:int64,a:super(int64|missing),b2:super(string|missing)}>

@@ -276,3 +276,65 @@ fn killed_spill_leaves_no_files() {
         assert!(left.is_empty(), "{signal}: {left:?}");
     }
 }
+
+const FIELDS: &[&str] = &[
+    "a:1",
+    "a:\"x\"",
+    "a:null",
+    "a:{b:1}",
+    "a:{b:\"y\",c:[1,\"z\"]}",
+    "b:[]::[int64]",
+    "b:[1,null,{d:2.5}]",
+    "b:set[1,2]",
+    "b:map{\"k\":1}",
+    "c:error(\"e\")",
+    "c:1::(int64|string)",
+    "c:2::any",
+    "d:3::port",
+    "d:4::uint8",
+    "d:{e:5}::rec",
+    "d:super(6::(int64|string),<int64>)",
+];
+
+/// Sorted files that were each fused, as JSON is, have the values, types and
+/// order in BSUP, for which they're fused again, that they have in SUP.
+#[test]
+fn records_fused_again_are_the_same() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for seed in 0..10 {
+        let mut rng = Rng(seed);
+        let mut files = Vec::new();
+        for f in 0..20 {
+            let mut sup = "type port=int64\ntype rec={e:int64}\n".to_string();
+            for _ in 0..1 + rng.below(10) {
+                let mut fields = vec![format!("n:{}", rng.below(50))];
+                for name in ["a:", "b:", "c:", "d:"] {
+                    let of_name: Vec<_> = FIELDS.iter().filter(|s| s.starts_with(name)).collect();
+                    if rng.below(2) == 0 {
+                        fields.push(of_name[rng.below(of_name.len())].to_string());
+                    }
+                }
+                sup += &format!("{{{}}}\n", fields.join(","));
+            }
+            let (src, out) = (format!("{f}.sup"), format!("{f}.bsup"));
+            fs::write(dir.join(&src), sup).unwrap();
+            let msg = run(dir, &["-o", &out, "-c", "superfuse", &src]);
+            assert!(msg.is_empty(), "{msg}");
+            files.push(out);
+        }
+        for (mem, cap) in [("1GiB", "10000"), ("1B", "10000"), ("1GiB", "30")] {
+            for q in ["sort n", "sort a, n", "sort n | values {typeof(this),this}"] {
+                let sort = |args: &[&str]| {
+                    let mut args = [args, &["-sortmem", mem, "-c", q]].concat();
+                    args.extend(files.iter().map(String::as_str));
+                    run(dir, &args)
+                };
+                let want = sort(&["-s"]);
+                let msg = sort(&["-framecap", cap, "-o", "out.bsup"]);
+                assert!(msg.is_empty(), "{msg}");
+                assert_eq!(run(dir, &["-s", "out.bsup"]), want, "seed {seed}: {q}");
+            }
+        }
+    }
+}

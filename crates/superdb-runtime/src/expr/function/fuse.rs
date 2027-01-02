@@ -92,7 +92,8 @@ impl Upcast {
             }
             return Some(Dynamic::new(d.tags.clone(), vals).into());
         }
-        if vec.typ() == *to && vec.kind() != Kind::Super {
+        // The kind of a named type's values is that of the type it names.
+        if vec.typ() == *to && (vec.kind() != Kind::Super || matches!(to, Type::Named(_))) {
             return Some(vec.clone());
         }
         if vec.is_empty() {
